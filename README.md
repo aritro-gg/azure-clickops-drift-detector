@@ -4,7 +4,30 @@ An Azure change-monitoring proof of concept that compares activity against an im
 
 ## Start the app
 
-Install these prerequisites once: Python, Azure CLI, Terraform, and ngrok. The launcher first asks for the Azure subscription ID, then securely prompts for your personal ngrok authtoken in the same terminal. Sign in at https://dashboard.ngrok.com/ to get your token. The launcher saves it using ngrok's user-level configuration; it is not written to this project, `.env`, or the repository.
+Install Python, Azure CLI, and Terraform before continuing.
+
+### 1. Install the Python dependencies
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Run these commands from the project directory. The launcher can also create `.venv` and install `requirements.txt` automatically if dependencies are missing.
+
+### 2. Install and configure ngrok
+
+Install ngrok and make sure `ngrok` is available on your `PATH`. Sign in at https://dashboard.ngrok.com/ to get your personal authtoken. The launcher securely prompts for it and saves it using ngrok's user-level configuration; it is not written to this project, `.env`, or the repository.
+
+### 3. Sign in to Azure
+
+```powershell
+az login
+```
+
+Complete the browser sign-in. If you are already signed in, you can skip this step; the launcher checks your Azure session and signs in if needed.
+
+### 4. Start the app from PowerShell
 
 From the project directory, run:
 
@@ -12,17 +35,13 @@ From the project directory, run:
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass; .\start.ps1
 ```
 
-To install the Python dependencies manually before starting the app:
+Enter the Azure subscription ID when prompted, or pass it directly:
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+.\start.ps1 -SubscriptionId "your-subscription-id"
 ```
 
-The launcher can also create `.venv` and install `requirements.txt` automatically when dependencies are missing, so manual installation is optional when using `start.ps1`.
-
-Enter the Azure subscription ID each time the launcher starts, or pass `-SubscriptionId <id>` to avoid that prompt. The subscription ID is used only for that run and is not saved to `.env` or the repository. The launcher then:
+The subscription ID is used only for that run and is not saved to `.env` or the repository. The launcher then:
 
 - Creates a local Python virtual environment and installs the app dependencies if needed.
 - Signs in to Azure if necessary and selects the subscription.
