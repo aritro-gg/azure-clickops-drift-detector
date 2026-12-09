@@ -1,0 +1,352 @@
+from app.database import (
+    get_baseline,
+    initialize_database,
+    list_events,
+    record_event,
+    replace_baselines,
+)
+from app.event_processor import process_resource_event
+from app.main import delete_alerts, receive_event_grid_events
+
+
+def test_deleting_baselined_nsg_creates_critical_out_of_band_alert(tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/sandbox"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_network_security_group",
+        "source_address": "azurerm_network_security_group.sandbox",
+        "expected": {"security_rules": []},
+    }], database_path)
+
+    class GraphMustNotBeQueried:
+        def get_resource(self, *_):
+            raise AssertionError("Deleted resources should use the event, not ARG")
+
+    event = {
+        "id": "nsg-delete-event",
+        "eventType": "Microsoft.Resources.ResourceDeleteSuccess",
+        "subject": resource_id,
+        "eventTime": "2026-12-07T10:00:00Z",
+        "data": {
+            "resourceUri": resource_id,
+            "operationName": {"localizedValue": "Delete Network Security Group"},
+            "claims": {"oid": "human-object-id", "name": "operator@example.com"},
+        },
+    }
+
+    alert, created = process_resource_event(
+        event,
+        GraphMustNotBeQueried(),
+        iac_principal_ids={"terraform-object-id"},
+        database_path=database_path,
+    )
+
+    assert created is True
+    assert alert["drift_state"] == "drift"
+    assert alert["severity"] == "critical"
+    assert alert["actor_classification"] == "out_of_band"
+    assert alert["differences"] == {
+        "resource_exists": {"expected": True, "actual": False}
+    }
+    assert len(list_events(database_path=database_path)) == 1
+
+
+def test_unbaselined_azure_resource_event_is_still_flagged(monkeypatch, tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Storage/storageAccounts/appdata"
+
+    class GraphMustNotBeCreated:
+        def __init__(self):
+            raise AssertionError("An unbaselined resource should not initialize ARG")
+
+    monkeypatch.setattr("app.main.settings.database_path", database_path)
+    monkeypatch.setattr("app.main.settings.azure_subscription_ids", "")
+    monkeypatch.setattr("app.main.settings.iac_principal_ids", "terraform-object-id")
+    monkeypatch.setattr("app.main.settings.event_grid_webhook_key", "")
+    monkeypatch.setattr("app.main.AzureGraph", GraphMustNotBeCreated)
+
+    event = {
+        "id": "storage-change-event",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": resource_id,
+        "eventTime": "2026-12-07T10:00:00Z",
+        "data": {
+            "resourceUri": resource_id,
+            "operationName": {"localizedValue": "Update Storage Account"},
+            "claims": {"oid": "human-object-id", "name": "operator@example.com"},
+        },
+    }
+
+    result = receive_event_grid_events([event])
+
+    assert result["processed"] == 0
+    assert result["ignored"] == 1
+    assert result["alerts"] == []
+    assert list_events(database_path=database_path) == []
+
+
+def test_approved_terraform_identity_is_not_reported_as_drift(tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_network_security_group",
+        "source_address": "azurerm_network_security_group.app",
+        "expected": {"security_rules": []},
+    }], database_path)
+
+    class GraphMustNotBeQueried:
+        def get_resource(self, *_):
+            raise AssertionError("Approved Terraform events should not be diffed")
+
+    event = {
+        "id": "terraform-change-event",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": resource_id,
+        "data": {
+            "resourceUri": resource_id,
+            "claims": {"oid": "terraform-object-id", "name": "terraform"},
+        },
+    }
+
+    alert, created = process_resource_event(
+        event,
+        GraphMustNotBeQueried(),
+        iac_principal_ids={"terraform-object-id"},
+        database_path=database_path,
+    )
+
+    assert alert is None
+    assert created is False
+    assert list_events(database_path=database_path) == []
+
+
+def test_in_sync_resource_event_is_not_stored_as_drift(tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_network_security_group",
+        "source_address": "azurerm_network_security_group.app",
+        "expected": {"security_rules": []},
+    }], database_path)
+
+    class MatchingGraph:
+        def get_resource(self, *_):
+            return {
+                "id": resource_id,
+                "type": "microsoft.network/networkSecurityGroups",
+                "properties": {"securityRules": []},
+            }
+
+    event = {
+        "id": "in-sync-event",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": resource_id,
+        "data": {"resourceUri": resource_id, "claims": {"oid": "human-id"}},
+    }
+
+    alert, created = process_resource_event(
+        event,
+        MatchingGraph(),
+        iac_principal_ids={"terraform-id"},
+        database_path=database_path,
+    )
+
+    assert alert is None
+    assert created is False
+    assert list_events(database_path=database_path) == []
+
+
+def test_nsg_security_rule_write_uses_parent_baseline(monkeypatch, tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app"
+    rule_id = f"{resource_id}/securityRules/allow-https"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_network_security_group",
+        "source_address": "azurerm_network_security_group.app",
+        "expected": {"security_rules": [{"name": "allow-http"}]},
+    }], database_path)
+
+    class ModifiedGraph:
+        def get_resource(self, requested_id, _):
+            assert requested_id == resource_id
+            return {
+                "id": resource_id,
+                "type": "microsoft.network/networkSecurityGroups",
+                "properties": {"securityRules": [{"name": "allow-https"}]},
+            }
+
+    event = {
+        "id": "nsg-rule-write-event",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": rule_id,
+        "data": {
+            "resourceUri": rule_id,
+            "operationName": {"localizedValue": "Create or Update Network Security Group Rule"},
+            "claims": {"oid": "human-object-id"},
+        },
+    }
+
+    monkeypatch.setattr("app.main.settings.database_path", database_path)
+    monkeypatch.setattr("app.main.settings.azure_subscription_ids", "sub-id")
+    monkeypatch.setattr("app.main.settings.iac_principal_ids", "terraform-object-id")
+    monkeypatch.setattr("app.main.settings.event_grid_webhook_key", "")
+    monkeypatch.setattr("app.main.AzureGraph", ModifiedGraph)
+
+    result = receive_event_grid_events([event])
+    assert result["processed"] == 1
+    alert = result["alerts"][0]
+    assert alert["resource_id"] == resource_id
+    assert alert["drift_state"] == "drift"
+    assert alert["differences"]["security_rules"]["expected"] == [{"name": "allow-http"}]
+    assert alert["differences"]["security_rules"]["actual"] == [{"name": "allow-https"}]
+
+
+def test_nsg_security_rule_delete_compares_parent_state(monkeypatch, tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app"
+    rule_id = f"{resource_id}/securityRules/allow-https"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_network_security_group",
+        "source_address": "azurerm_network_security_group.app",
+        "expected": {"security_rules": [{"name": "allow-https"}]},
+    }], database_path)
+
+    class ModifiedGraph:
+        def get_resource(self, requested_id, _):
+            assert requested_id == resource_id
+            return {
+                "id": resource_id,
+                "type": "microsoft.network/networkSecurityGroups",
+                "properties": {"securityRules": []},
+            }
+
+    event = {
+        "id": "nsg-rule-delete-event",
+        "eventType": "Microsoft.Resources.ResourceDeleteSuccess",
+        "subject": rule_id,
+        "data": {
+            "resourceUri": rule_id,
+            "operationName": {"localizedValue": "Delete Network Security Group Rule"},
+            "claims": {"oid": "human-object-id"},
+        },
+    }
+
+    monkeypatch.setattr("app.main.settings.database_path", database_path)
+    monkeypatch.setattr("app.main.settings.azure_subscription_ids", "sub-id")
+    monkeypatch.setattr("app.main.settings.iac_principal_ids", "terraform-object-id")
+    monkeypatch.setattr("app.main.settings.event_grid_webhook_key", "")
+    monkeypatch.setattr("app.main.AzureGraph", ModifiedGraph)
+
+    result = receive_event_grid_events([event])
+    assert result["processed"] == 1
+    alert = result["alerts"][0]
+    assert alert["resource_id"] == resource_id
+    assert alert["severity"] == "high"
+    assert "resource_exists" not in alert["differences"]
+    assert alert["differences"]["security_rules"]["actual"] == []
+
+
+def test_event_grid_subscription_validation(monkeypatch):
+    monkeypatch.setattr("app.main.settings.event_grid_webhook_key", "")
+    result = receive_event_grid_events([{
+        "eventType": "Microsoft.EventGrid.SubscriptionValidationEvent",
+        "data": {"validationCode": "challenge-123"},
+    }])
+
+    assert result == {"validationResponse": "challenge-123"}
+
+
+def test_changed_disk_event_is_persisted_and_deduplicated(monkeypatch, tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/disks/data"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_managed_disk",
+        "source_address": "azurerm_managed_disk.data",
+        "expected": {"disk_size_gb": 128, "sku": "Premium_LRS"},
+    }], database_path)
+    monkeypatch.setattr("app.main.settings.database_path", database_path)
+    monkeypatch.setattr("app.main.settings.azure_subscription_ids", "sub-id")
+    monkeypatch.setattr("app.main.settings.iac_principal_ids", "terraform-object-id")
+    monkeypatch.setattr("app.main.settings.event_grid_webhook_key", "")
+
+    class FakeGraph:
+        def get_resource(self, requested_id, subscription_ids):
+            assert requested_id == resource_id
+            assert subscription_ids == ["sub-id"]
+            return {
+                "id": resource_id,
+                "type": "microsoft.compute/disks",
+                "sku": {"name": "Premium_LRS"},
+                "properties": {"diskSizeGB": 256},
+            }
+
+    monkeypatch.setattr("app.main.AzureGraph", FakeGraph)
+    event = {
+        "id": "change-event-1",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": resource_id,
+        "eventTime": "2026-12-07T10:00:00Z",
+        "data": {
+            "resourceUri": resource_id,
+            "operationName": {"localizedValue": "Update disk"},
+            "claims": {
+                "oid": "human-object-id",
+                "name": "person@example.com",
+            },
+        },
+    }
+
+    first = receive_event_grid_events([event])
+    duplicate = receive_event_grid_events([event])
+    rows = list_events(database_path=database_path)
+
+    assert first["processed"] == 1
+    assert first["alerts"][0]["drift_state"] == "drift"
+    assert first["alerts"][0]["actor_classification"] == "out_of_band"
+    assert first["alerts"][0]["billing_sensitive"] is True
+    assert first["alerts"][0]["differences"]["disk_size_gb"] == {
+        "expected": 128,
+        "actual": 256,
+    }
+    assert duplicate["duplicates"] == 1
+    assert len(rows) == 1
+
+
+def test_clear_logs_removes_events_but_keeps_baselines(monkeypatch, tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/disks/data"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_managed_disk",
+        "source_address": "azurerm_managed_disk.data",
+        "expected": {"disk_size_gb": 128},
+    }], database_path)
+    record_event({
+        "resource_id": resource_id,
+        "resource_type": "microsoft.compute/disks",
+        "event_type": "Microsoft.Resources.ResourceWriteSuccess",
+        "actor_classification": "out_of_band",
+        "drift_state": "drift",
+        "differences": {"disk_size_gb": {"expected": 128, "actual": 256}},
+        "billing_sensitive": True,
+        "severity": "high",
+    }, database_path)
+    monkeypatch.setattr("app.main.settings.database_path", database_path)
+
+    assert delete_alerts() == {"cleared": 1}
+    assert list_events(database_path=database_path) == []
+    assert get_baseline(resource_id, database_path) is not None

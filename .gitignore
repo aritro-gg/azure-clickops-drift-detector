@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+.pytest_cache/
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.tfstate
+*.tfstate.*
+terraform-state.json
