@@ -67,6 +67,33 @@ Confirm the replacement when prompted. If your Terraform working directory diffe
 
 The app reports confirmed drift for imported NSGs' security rules, VM sizes, and managed-disk sizes/SKUs. Changes to other resource types or properties are not currently compared. Set `IAC_PRINCIPAL_IDS` in `.env` to classify your Terraform identity; otherwise actor classification may be unclassified.
 
+### Terraform identity and drift detection
+
+The app identifies Terraform-originated changes by the Azure principal ID in the activity event. The Azure subscription ID is not an identity, and Azure does not label an event as “Terraform” or “Portal.”
+
+Check which identity Terraform uses. If it authenticates through the Azure CLI, inspect the signed-in account:
+
+```powershell
+az account show --query user -o json
+az ad signed-in-user show --query id -o tsv
+```
+
+If Terraform uses a service principal, find its client ID in the Terraform provider configuration or the `ARM_CLIENT_ID` environment variable, then get that service principal's object ID:
+
+```powershell
+az ad sp show --id "<client-id>" --query id -o tsv
+```
+
+Put the resulting object ID in your local `.env` file:
+
+```dotenv
+IAC_PRINCIPAL_IDS=<terraform-principal-object-id>
+```
+
+For multiple Terraform identities, separate their object IDs with commas. Restart the app after changing `.env`. Events from these identities are excluded from drift detection.
+
+**Important:** if Terraform and your Portal login use the same Azure identity, the app cannot tell which tool made a change. Adding that identity to `IAC_PRINCIPAL_IDS` will suppress Portal changes by that identity as well. To ignore Terraform applies while still detecting your Portal edits, use a dedicated service principal or managed identity for Terraform and list only that identity's object ID here.
+
 Use **Clear logs** in the dashboard to permanently remove all recorded drift events. This does not change the imported Terraform baseline.
 
 Run the tests with:
