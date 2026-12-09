@@ -100,7 +100,7 @@ Write-Host "Add this value to .env as IAC_PRINCIPAL_IDS: $spObjectId"
 IAC_PRINCIPAL_IDS=<terraform-principal-object-id>
 ```
 
-For multiple Terraform identities, separate their object IDs with commas. Restart the app after changing `.env`. Events from these identities are excluded from drift detection; your portal events remain visible because they have your personal account's different principal ID.
+For multiple Terraform identities, separate their IDs with commas. The app checks both the object ID and client ID claims when Azure provides them; the object ID is preferred. Restart the app after changing `.env`. Events from these identities are excluded from drift detection; your portal events remain visible because they have your personal account's different principal ID.
 
 **Important:** if Terraform and your Portal login use the same Azure identity, the app cannot tell which tool made a change. Adding that identity to `IAC_PRINCIPAL_IDS` will suppress Portal changes by that identity as well. To ignore Terraform applies while still detecting your Portal edits, use a dedicated service principal or managed identity for Terraform and list only that identity's object ID here.
 

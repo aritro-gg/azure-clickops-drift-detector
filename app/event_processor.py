@@ -25,6 +25,15 @@ def _claim(claims: dict[str, Any], candidates: tuple[str, ...]) -> str | None:
     return None
 
 
+def _claim_values(claims: dict[str, Any], candidates: tuple[str, ...]) -> set[str]:
+    values = set()
+    for key in candidates:
+        value = claims.get(key)
+        if value:
+            values.add(str(value).casefold())
+    return values
+
+
 def _operation_name(data: dict[str, Any]) -> str | None:
     operation = data.get("operationName")
     if isinstance(operation, dict):
@@ -91,15 +100,21 @@ def process_resource_event(
     claims = data.get("claims") or {}
     actor = _claim(claims, NAME_CLAIMS) or data.get("caller")
     actor_id = _claim(claims, IDENTITY_CLAIMS)
+    actor_ids = _claim_values(claims, IDENTITY_CLAIMS)
+    authorization = data.get("authorization") or {}
+    evidence = authorization.get("evidence") or {}
     if not actor_id:
-        authorization = data.get("authorization") or {}
-        evidence = authorization.get("evidence") or {}
         actor_id = evidence.get("principalId")
+    if actor_id:
+        actor_ids.add(str(actor_id).casefold())
+    principal_id = evidence.get("principalId")
+    if principal_id:
+        actor_ids.add(str(principal_id).casefold())
 
     approved_ids = {item.casefold() for item in (iac_principal_ids or set())}
-    if not actor_id or not approved_ids:
+    if not actor_ids or not approved_ids:
         actor_classification = "unclassified"
-    elif actor_id.casefold() in approved_ids:
+    elif actor_ids & approved_ids:
         actor_classification = "approved_iac"
     else:
         actor_classification = "out_of_band"

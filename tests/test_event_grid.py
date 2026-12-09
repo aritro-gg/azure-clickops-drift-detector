@@ -125,6 +125,47 @@ def test_approved_terraform_identity_is_not_reported_as_drift(tmp_path):
     assert list_events(database_path=database_path) == []
 
 
+def test_approved_terraform_client_id_matches_when_object_id_is_also_present(tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_network_security_group",
+        "source_address": "azurerm_network_security_group.app",
+        "expected": {"security_rules": []},
+    }], database_path)
+
+    class GraphMustNotBeQueried:
+        def get_resource(self, *_):
+            raise AssertionError("Approved Terraform events should not be diffed")
+
+    event = {
+        "id": "terraform-client-id-event",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": resource_id,
+        "data": {
+            "resourceUri": resource_id,
+            "claims": {
+                "oid": "terraform-object-id",
+                "appid": "terraform-client-id",
+                "name": "terraform",
+            },
+        },
+    }
+
+    alert, created = process_resource_event(
+        event,
+        GraphMustNotBeQueried(),
+        iac_principal_ids={"terraform-client-id"},
+        database_path=database_path,
+    )
+
+    assert alert is None
+    assert created is False
+    assert list_events(database_path=database_path) == []
+
+
 def test_in_sync_resource_event_is_not_stored_as_drift(tmp_path):
     database_path = str(tmp_path / "driftwatch.db")
     initialize_database(database_path)
