@@ -69,28 +69,38 @@ The app reports confirmed drift for imported NSGs' security rules, VM sizes, and
 
 ### Terraform identity and drift detection
 
-The app identifies Terraform-originated changes by the Azure principal ID in the activity event. The Azure subscription ID is not an identity, and Azure does not label an event as “Terraform” or “Portal.”
+The app identifies Terraform-originated changes by the Azure principal ID in the activity event. The Azure subscription ID is not an identity, and Azure does not label an event as “Terraform” or “Portal.” The app can continue using your normal `az login` account; only Terraform needs to use the separate identity.
 
-Check which identity Terraform uses. If it authenticates through the Azure CLI, inspect the signed-in account:
-
-```powershell
-az account show --query user -o json
-az ad signed-in-user show --query id -o tsv
-```
-
-If Terraform uses a service principal, find its client ID in the Terraform provider configuration or the `ARM_CLIENT_ID` environment variable, then get that service principal's object ID:
+For local Terraform runs, create a dedicated service principal and pass its credentials to Terraform in the same PowerShell session. The following one-time example grants the `Contributor` role at subscription scope; prefer a narrower scope and role where practical. Run it while signed in with an account allowed to create service principals and role assignments:
 
 ```powershell
-az ad sp show --id "<client-id>" --query id -o tsv
+$subscriptionId = "<your-subscription-id>"
+$tenantId = az account show --subscription $subscriptionId --query tenantId -o tsv
+$sp = az ad sp create-for-rbac `
+    --name "terraform-drift-detector" `
+    --role Contributor `
+    --scopes "/subscriptions/$subscriptionId" | ConvertFrom-Json
+
+$env:ARM_CLIENT_ID = $sp.appId
+$env:ARM_CLIENT_SECRET = $sp.password
+$env:ARM_TENANT_ID = $tenantId
+$env:ARM_SUBSCRIPTION_ID = $subscriptionId
 ```
 
-Put the resulting object ID in your local `.env` file:
+Run `terraform init` and `terraform apply` from that same PowerShell session. The AzureRM provider reads these `ARM_*` variables, so its provider configuration should not force Azure CLI authentication (for example, `use_cli = true`). Keep the client secret only in the current process or a secrets manager; do not put it in Terraform files, `.env`, or state.
+
+Get the service principal's **object ID** (not its client ID) and add it to your local `.env` file:
+
+```powershell
+$spObjectId = az ad sp show --id $sp.appId --query id -o tsv
+Write-Host "Add this value to .env as IAC_PRINCIPAL_IDS: $spObjectId"
+```
 
 ```dotenv
 IAC_PRINCIPAL_IDS=<terraform-principal-object-id>
 ```
 
-For multiple Terraform identities, separate their object IDs with commas. Restart the app after changing `.env`. Events from these identities are excluded from drift detection.
+For multiple Terraform identities, separate their object IDs with commas. Restart the app after changing `.env`. Events from these identities are excluded from drift detection; your portal events remain visible because they have your personal account's different principal ID.
 
 **Important:** if Terraform and your Portal login use the same Azure identity, the app cannot tell which tool made a change. Adding that identity to `IAC_PRINCIPAL_IDS` will suppress Portal changes by that identity as well. To ignore Terraform applies while still detecting your Portal edits, use a dedicated service principal or managed identity for Terraform and list only that identity's object ID here.
 
