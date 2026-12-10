@@ -1,5 +1,6 @@
 import hmac
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from app.config import settings
 from app.database import (
     clear_events,
     get_baseline,
+    get_event_stats,
     initialize_database,
     list_events,
     replace_baselines,
@@ -30,6 +32,44 @@ RESOURCE_CHANGE_EVENTS = {
     "Microsoft.Resources.ResourceActionSuccess",
 }
 APP_DIR = Path(__file__).parent
+EMAIL_PATTERN = re.compile(
+    r"[A-Z0-9.!$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+",
+    re.IGNORECASE,
+)
+RESOURCE_TYPE_LABELS = {
+    "azurerm_linux_virtual_machine": "Virtual machine",
+    "azurerm_windows_virtual_machine": "Virtual machine",
+    "azurerm_managed_disk": "Managed disk",
+    "azurerm_network_security_group": "Network security group",
+    "microsoft.compute/disks": "Managed disk",
+    "microsoft.compute/virtualmachines": "Virtual machine",
+    "microsoft.network/networkinterfaces": "Network interface",
+    "microsoft.network/networksecuritygroups": "Network security group",
+    "microsoft.network/virtualnetworks": "Virtual network",
+}
+DRIFT_STATE_LABELS = {
+    "approved_iac": "Terraform change",
+    "baseline_missing": "No baseline",
+    "current_state_unavailable": "Could not verify",
+    "drift": "Drift detected",
+    "in_sync": "Matches baseline",
+}
+
+
+def _display_actor(actor: str | None) -> str:
+    if not actor:
+        return "Email unavailable"
+    match = EMAIL_PATTERN.search(actor)
+    return match.group(0) if match else "Email unavailable"
+
+
+def _display_resource_type(resource_type: str | None) -> str:
+    if not resource_type:
+        return "Azure resource"
+    return RESOURCE_TYPE_LABELS.get(
+        resource_type.casefold(),
+        resource_type.rsplit("/", 1)[-1].replace("_", " ").title(),
+    )
 
 
 @asynccontextmanager
@@ -58,19 +98,25 @@ def health() -> dict[str, str]:
 @app.get("/", response_class=HTMLResponse)
 def dashboard(request: Request) -> HTMLResponse:
     events = list_events(limit=1000, status="all")
+    stats = get_event_stats()
+    for event in events:
+        event["display_actor"] = _display_actor(event["actor"])
+        event["display_resource_type"] = _display_resource_type(event["resource_type"])
+        event["display_drift_state"] = DRIFT_STATE_LABELS.get(
+            event["drift_state"],
+            event["drift_state"].replace("_", " ").title(),
+        )
+        if (
+            event["drift_state"] == "drift"
+            and event["actor_classification"] == "unclassified"
+        ):
+            event["display_drift_state"] = "Mismatch (source unconfirmed)"
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",
         context={
             "events": events,
-            "stats": {
-                "total": len(events),
-                "drift": sum(item["drift_state"] == "drift" for item in events),
-                "out_of_band": sum(
-                    item["actor_classification"] == "out_of_band" for item in events
-                ),
-                "billing": sum(item["billing_sensitive"] for item in events),
-            },
+            "stats": stats,
         },
     )
 
@@ -143,17 +189,8 @@ def receive_event_grid_events(
 
         try:
             resource_id = data.get("resourceUri") or event.get("subject")
-            baseline_resource_id, is_nsg_security_rule_event = normalize_event_resource_id(
-                resource_id
-            )
-            if (
-                graph is None
-                and (
-                    event_type != "Microsoft.Resources.ResourceDeleteSuccess"
-                    or is_nsg_security_rule_event
-                )
-                and get_baseline(baseline_resource_id) is not None
-            ):
+            baseline_resource_id, _ = normalize_event_resource_id(resource_id)
+            if graph is None and get_baseline(baseline_resource_id) is not None:
                 graph = AzureGraph()
             alert, created = process_resource_event(
                 event,
@@ -164,9 +201,7 @@ def receive_event_grid_events(
         except Exception as exc:
             logger.exception("Unable to process Azure management event")
             raise HTTPException(status_code=502, detail=f"Unable to process Azure event: {exc}") from exc
-        if alert is None:
-            ignored += 1
-        elif created:
+        if created:
             alerts.append(alert)
         else:
             duplicates += 1

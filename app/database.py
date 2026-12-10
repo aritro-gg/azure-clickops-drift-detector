@@ -44,6 +44,8 @@ def initialize_database(database_path: str | None = None) -> None:
                 differences_json TEXT NOT NULL,
                 expected_json TEXT,
                 actual_json TEXT,
+                affected_resources_json TEXT NOT NULL DEFAULT '[]',
+                impact_analysis_status TEXT NOT NULL DEFAULT 'not_checked',
                 billing_sensitive INTEGER NOT NULL,
                 billing_note TEXT,
                 severity TEXT NOT NULL,
@@ -53,6 +55,18 @@ def initialize_database(database_path: str | None = None) -> None:
             CREATE INDEX IF NOT EXISTS events_status_idx ON events(status);
             """
         )
+        event_columns = {
+            column["name"]
+            for column in connection.execute("PRAGMA table_info(events)").fetchall()
+        }
+        if "affected_resources_json" not in event_columns:
+            connection.execute(
+                "ALTER TABLE events ADD COLUMN affected_resources_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        if "impact_analysis_status" not in event_columns:
+            connection.execute(
+                "ALTER TABLE events ADD COLUMN impact_analysis_status TEXT NOT NULL DEFAULT 'not_checked'"
+            )
 
 
 def replace_baselines(
@@ -105,9 +119,10 @@ def record_event(
             """INSERT OR IGNORE INTO events (
                 event_id, resource_id, resource_type, event_type, operation, actor,
                 actor_id, actor_classification, caller_ip, event_time, received_at,
-                drift_state, differences_json, expected_json, actual_json,
+                drift_state, differences_json, expected_json, actual_json, affected_resources_json,
+                impact_analysis_status,
                 billing_sensitive, billing_note, severity, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 event_id,
                 event["resource_id"],
@@ -126,6 +141,8 @@ def record_event(
                 if event.get("expected") is not None else None,
                 json.dumps(event["actual"], sort_keys=True)
                 if event.get("actual") is not None else None,
+                json.dumps(event.get("affected_resources") or [], sort_keys=True),
+                event.get("impact_analysis_status", "not_checked"),
                 int(event.get("billing_sensitive", False)),
                 event.get("billing_note"),
                 event["severity"],
@@ -145,7 +162,7 @@ def list_events(
     database_path: str | None = None,
 ) -> list[dict[str, Any]]:
     limit = min(max(limit, 1), 1000)
-    query = "SELECT * FROM events WHERE drift_state = 'drift'"
+    query = "SELECT * FROM events"
     parameters: list[Any] = []
     if status and status != "all":
         query += " AND status = ?"
@@ -155,6 +172,34 @@ def list_events(
     with _connect(database_path) as connection:
         rows = connection.execute(query, parameters).fetchall()
     return [_decode_event(row) for row in rows]
+
+
+def get_event_stats(database_path: str | None = None) -> dict[str, int]:
+    with _connect(database_path) as connection:
+        row = connection.execute(
+            """SELECT
+                   COUNT(*) AS total,
+                   SUM(CASE
+                       WHEN drift_state = 'drift'
+                       AND actor_classification = 'out_of_band'
+                       THEN 1 ELSE 0
+                   END) AS confirmed_drift,
+                   SUM(CASE
+                       WHEN actor_classification = 'approved_iac'
+                       THEN 1 ELSE 0
+                   END) AS iac_changes,
+                   SUM(CASE
+                       WHEN actor_classification = 'out_of_band'
+                       THEN 1 ELSE 0
+                   END) AS non_iac_changes
+               FROM events"""
+        ).fetchone()
+    return {
+        "total": row["total"] or 0,
+        "confirmed_drift": row["confirmed_drift"] or 0,
+        "iac_changes": row["iac_changes"] or 0,
+        "non_iac_changes": row["non_iac_changes"] or 0,
+    }
 
 
 def update_event_status(
@@ -177,6 +222,7 @@ def clear_events(database_path: str | None = None) -> int:
 def _decode_event(row: sqlite3.Row) -> dict[str, Any]:
     result = dict(row)
     result["differences"] = json.loads(result.pop("differences_json"))
+    result["affected_resources"] = json.loads(result.pop("affected_resources_json"))
     for key in ("expected_json", "actual_json"):
         value = result.pop(key)
         result[key.removesuffix("_json")] = json.loads(value) if value else None

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Drift Detector | Cloud Governance PoC</title>
+  <title>Drift Detector | Azure Infrastructure Monitoring</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;800&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -15,7 +15,7 @@
       <span class="brand-mark">D</span>
       <span>Drift Detector<span class="brand-period">.</span></span>
     </a>
-    <div class="sidebar-label">POC WORKSPACE</div>
+    <div class="sidebar-label">AZURE WORKSPACE</div>
     <a class="nav-item active" href="/">
       <span class="nav-indicator"></span>
       Drift monitoring
@@ -31,52 +31,53 @@
     <header class="topbar">
       <div class="breadcrumb">CLOUD GOVERNANCE / AZURE</div>
       <div class="topbar-actions">
-        <button class="clear-button" id="clear-logs" type="button">Clear logs</button>
+        <button class="clear-button" id="clear-logs" type="button">Clear activity</button>
         <button class="refresh-button" id="refresh" type="button">Refresh feed</button>
       </div>
     </header>
 
     <section class="page-heading">
       <div>
-        <p class="eyebrow">INFRASTRUCTURE GOVERNANCE <span>PROOF OF CONCEPT</span></p>
+        <p class="eyebrow">AZURE INFRASTRUCTURE MONITORING</p>
         <h1>Drift Detector</h1>
-        <p class="subheading">Azure activity reviewed against the approved Terraform baseline.</p>
+        <p class="subheading">See Azure changes, compare them with Terraform, and spot manual drift.</p>
       </div>
       <div class="updated-label"><span class="live-dot"></span> LIVE EVENT MONITORING</div>
     </section>
 
     <section class="metrics" aria-label="Event summary">
-      <div class="metric metric-total"><span class="metric-label">CHANGE EVENTS</span><strong>{{ stats.total }}</strong></div>
-      <div class="metric metric-drift"><span class="metric-label">CONFIRMED DRIFT</span><strong>{{ stats.drift }}</strong></div>
-      <div class="metric metric-actor"><span class="metric-label">NON-IAC CHANGES</span><strong>{{ stats.out_of_band }}</strong></div>
-      <div class="metric metric-billing"><span class="metric-label">COST-SENSITIVE</span><strong>{{ stats.billing }}</strong></div>
+      <div class="metric metric-total"><span class="metric-label">ALL CHANGE EVENTS</span><strong>{{ stats.total }}</strong></div>
+      <div class="metric metric-drift"><span class="metric-label">CONFIRMED DRIFT</span><strong>{{ stats.confirmed_drift }}</strong></div>
+      <div class="metric metric-iac"><span class="metric-label">TERRAFORM (IaC) CHANGES</span><strong>{{ stats.iac_changes }}</strong></div>
+      <div class="metric metric-non-iac"><span class="metric-label">MANUAL (NON-IaC) CHANGES</span><strong>{{ stats.non_iac_changes }}</strong></div>
     </section>
 
     <section class="feed-section">
       <div class="feed-toolbar">
         <div>
-          <h2>Drift review</h2>
-          <span class="feed-count">Azure changes that differ from the approved baseline</span>
+          <h2>Infrastructure activity</h2>
+          <span class="feed-count">Every tracked change, with its Terraform origin and potential impact</span>
         </div>
         <label class="search-box">
           <span class="search-label">FILTER</span>
-          <input id="search" type="search" placeholder="Resource, actor, operation" autocomplete="off">
+          <input id="search" type="search" placeholder="Resource, person, or change" autocomplete="off">
         </label>
       </div>
 
       <div class="filter-row" role="group" aria-label="Filter events">
-        <button class="filter-button selected" data-filter="all" type="button">All drift</button>
-        <button class="filter-button" data-filter="out_of_band" type="button">Outside IaC identity</button>
-        <button class="filter-button" data-filter="billing" type="button">Billing review</button>
+        <button class="filter-button selected" data-filter="all" type="button">All activity</button>
+        <button class="filter-button" data-filter="drift" type="button">Drift detected</button>
+        <button class="filter-button" data-filter="iac" type="button">Terraform changes</button>
+        <button class="filter-button" data-filter="non_iac" type="button">Manual changes</button>
         <span class="filter-spacer"></span>
         <span class="table-meta">Sorted by received time</span>
       </div>
 
       <section class="severity-legend" aria-label="Severity legend">
         <span class="legend-title">SEVERITY</span>
-        <span class="legend-item"><span class="legend-dot legend-high"></span><strong>High</strong> — out-of-band, billing-sensitive, or deleted resources</span>
-        <span class="legend-item"><span class="legend-dot legend-moderate"></span><strong>Moderate</strong> — other confirmed drift</span>
-        <span class="legend-item"><span class="legend-dot legend-low"></span><strong>Low</strong> — informational (not currently generated)</span>
+        <span class="legend-item"><span class="legend-dot legend-high"></span><strong>High</strong> — confirmed drift or resource removal</span>
+        <span class="legend-item"><span class="legend-dot legend-moderate"></span><strong>Moderate</strong> — other baseline mismatch</span>
+        <span class="legend-item"><span class="legend-dot legend-low"></span><strong>Low</strong> — no drift or Terraform change</span>
       </section>
 
       <div class="table-scroll">
@@ -84,11 +85,11 @@
           <thead>
             <tr>
               <th>SEVERITY</th>
-              <th>RESOURCE / OPERATION</th>
-              <th>ACTOR</th>
-              <th>OBSERVED</th>
-              <th>BASELINE CHECK</th>
-              <th>STATUS</th>
+              <th>RESOURCE / CHANGE</th>
+              <th>CHANGED BY</th>
+              <th>TIME (IST)</th>
+              <th>BASELINE RESULT</th>
+              <th title="Azure dependency references that may be affected by this change">POTENTIALLY AFFECTED RESOURCES</th>
             </tr>
           </thead>
           <tbody id="events-body">
@@ -96,48 +97,73 @@
             <tr class="event-row"
                 data-drift="{{ event.drift_state }}"
                 data-actor-class="{{ event.actor_classification }}"
-                data-billing="{{ 'true' if event.billing_sensitive else 'false' }}"
-                data-search="{{ (event.resource_id ~ ' ' ~ (event.actor or '') ~ ' ' ~ (event.operation or ''))|lower }}">
+                data-search="{{ (event.resource_id ~ ' ' ~ event.display_actor ~ ' ' ~ (event.operation or ''))|lower }}">
               <td><span class="severity severity-{{ event.severity }}"><span></span>{{ event.severity|upper }}</span></td>
               <td class="resource-cell">
                 <span class="resource-name">{{ event.resource_id.split('/')[-1] }}</span>
-                <span class="resource-id">{{ event.resource_type or 'Azure resource' }}</span>
+                <span class="resource-id">{{ event.display_resource_type }}</span>
                 <details class="event-details">
                   <summary>{{ event.operation or event.event_type }}</summary>
                   <div class="detail-content">
                     <div class="detail-line"><span>Resource ID</span><code>{{ event.resource_id }}</code></div>
                     {% if event.actor_id %}<div class="detail-line"><span>Principal ID</span><code>{{ event.actor_id }}</code></div>{% endif %}
                     {% if event.caller_ip %}<div class="detail-line"><span>Caller IP</span><code>{{ event.caller_ip }}</code></div>{% endif %}
-                    <div class="detail-line"><span>Expected vs current</span></div>
-                    <pre>{{ event.differences|tojson(indent=2) }}</pre>
+                    <div class="comparison-block comparison-actual">
+                      <strong class="comparison-label">What is in Azure (Actual)</strong>
+                      <pre><code>{{ event.actual|tojson(indent=2) }}</code></pre>
+                    </div>
+                    <div class="comparison-block comparison-expected">
+                      <strong class="comparison-label">What is expected (Baseline)</strong>
+                      <pre><code>{{ event.expected|tojson(indent=2) }}</code></pre>
+                    </div>
                     {% if event.billing_note %}<p class="billing-note">{{ event.billing_note }}</p>{% endif %}
                   </div>
                 </details>
               </td>
               <td>
-                <span class="actor-name">{{ event.actor or 'Unknown actor' }}</span>
-                <span class="actor-class actor-{{ event.actor_classification }}">{{ event.actor_classification|replace('_', ' ') }}</span>
+                <span class="actor-name">{{ event.display_actor }}</span>
+                <span class="actor-class actor-{{ event.actor_classification }}">{{ 'IaC' if event.actor_classification == 'approved_iac' else 'Non-IaC' if event.actor_classification == 'out_of_band' else 'Unclassified' }}</span>
               </td>
               <td class="time-cell">
-                <time>{{ event.event_time or event.received_at }}</time>
+                <time datetime="{{ event.event_time or event.received_at }}">{{ event.event_time or event.received_at }}</time>
                 <span>{{ event.event_type.replace('Microsoft.Resources.', '') }}</span>
               </td>
-              <td><span class="drift-state state-{{ event.drift_state }}">{{ event.drift_state|replace('_', ' ') }}</span></td>
+              <td><span class="drift-state state-{{ event.drift_state }}">{{ event.display_drift_state }}</span></td>
               <td>
-                <button class="status-button status-{{ event.status }}" data-event-id="{{ event.event_id }}" data-status="{{ event.status }}" type="button">
-                  {{ 'Resolve' if event.status == 'open' else 'Resolved' }}
-                </button>
+                {% if event.affected_resources %}
+                <details class="affected-details">
+                  <summary>{{ event.affected_resources|length }} linked resource{{ '' if event.affected_resources|length == 1 else 's' }}</summary>
+                  <ul>
+                    {% for resource in event.affected_resources[:5] %}
+                    <li>
+                      <strong>{{ resource.name }}</strong>
+                      <span>{{ resource.label }} - {{ resource.relationship }}</span>
+                      <code title="{{ resource.id }}">{{ resource.id }}</code>
+                    </li>
+                    {% endfor %}
+                    {% if event.affected_resources|length > 5 %}
+                    <li class="more-affected">More resources may be linked; showing the first 5.</li>
+                    {% endif %}
+                  </ul>
+                </details>
+                {% elif event.impact_analysis_status == 'unavailable' %}
+                <span class="impact-empty">Impact details are temporarily unavailable</span>
+                {% elif event.impact_analysis_status == 'checked' %}
+                <span class="impact-empty">No linked resources found</span>
+                {% else %}
+                <span class="impact-empty">Checked when drift is detected</span>
+                {% endif %}
               </td>
             </tr>
             {% else %}
-            <tr class="empty-row"><td colspan="6"><span class="empty-mark">0</span><strong>No confirmed drift detected</strong><span>Only Azure events that differ from a supported imported baseline appear here.</span></td></tr>
+            <tr class="empty-row"><td colspan="6"><span class="empty-mark">0</span><strong>No Azure change events recorded</strong><span>Events will appear here after the Event Grid listener receives them.</span></td></tr>
             {% endfor %}
           </tbody>
         </table>
       </div>
-      <footer class="feed-footer"><span>BASELINE SCOPE</span><strong>Azure NSGs · managed disks · Linux and Windows VMs</strong><span class="footer-separator"></span><span>REFRESH INTERVAL</span><strong>30 seconds</strong></footer>
+      <footer class="feed-footer"><span>MONITORED RESOURCES</span><strong>Network security groups · virtual machines · managed disks</strong><span class="footer-separator"></span><span>AUTO-REFRESH</span><strong>30 seconds</strong></footer>
     </section>
-    <footer class="page-footer">DRIFT DETECTOR POC <span>·</span> EVENT-DRIVEN MONITORING</footer>
+    <footer class="page-footer">DRIFT DETECTOR <span>·</span> AZURE INFRASTRUCTURE MONITORING</footer>
   </main>
   <script src="/static/dashboard.js" defer></script>
 </body>

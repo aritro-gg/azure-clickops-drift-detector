@@ -8,10 +8,29 @@ function applyFilters() {
   for (const row of rows) {
     const matchesSearch = row.dataset.search.includes(query);
     const matchesFilter = activeFilter === 'all'
-      || (activeFilter === 'out_of_band' && row.dataset.actorClass === 'out_of_band')
-      || (activeFilter === 'billing' && row.dataset.billing === 'true');
+      || (activeFilter === 'drift' && row.dataset.drift === 'drift' && row.dataset.actorClass === 'out_of_band')
+      || (activeFilter === 'iac' && row.dataset.actorClass === 'approved_iac')
+      || (activeFilter === 'non_iac' && row.dataset.actorClass === 'out_of_band');
     row.hidden = !(matchesSearch && matchesFilter);
   }
+}
+
+for (const time of document.querySelectorAll('.time-cell time[datetime]')) {
+  const date = new Date(time.dateTime);
+  if (Number.isNaN(date.getTime())) continue;
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const local = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  time.textContent = `${local.year}-${local.month}-${local.day} ${local.hour}:${local.minute}:${local.second} (IST)`;
+  time.title = 'India Standard Time (UTC+05:30)';
 }
 
 searchInput.addEventListener('input', applyFilters);
@@ -25,7 +44,7 @@ for (const button of filterButtons) {
 
 document.querySelector('#refresh').addEventListener('click', () => window.location.reload());
 document.querySelector('#clear-logs').addEventListener('click', async (event) => {
-  if (!window.confirm('Clear all drift logs? This cannot be undone. Baselines will not be changed.')) return;
+  if (!window.confirm('Clear all recorded activity? This cannot be undone. Baselines will not change.')) return;
 
   const button = event.currentTarget;
   button.disabled = true;
@@ -38,24 +57,5 @@ document.querySelector('#clear-logs').addEventListener('click', async (event) =>
     window.alert(error.message);
   }
 });
-
-for (const button of document.querySelectorAll('.status-button:not(.status-resolved)')) {
-  button.addEventListener('click', async () => {
-    button.disabled = true;
-    try {
-      const response = await fetch(`/api/alerts/${encodeURIComponent(button.dataset.eventId)}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: 'resolved' }),
-      });
-      if (!response.ok) throw new Error('Could not update alert status');
-      button.textContent = 'Resolved';
-      button.classList.add('status-resolved');
-    } catch (error) {
-      button.disabled = false;
-      window.alert(error.message);
-    }
-  });
-}
 
 window.setTimeout(() => window.location.reload(), 30000);

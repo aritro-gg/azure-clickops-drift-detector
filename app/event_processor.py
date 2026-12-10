@@ -1,9 +1,13 @@
+import logging
 from typing import Any
+
+from azure.core.exceptions import AzureError
 
 from app.database import get_baseline, record_event
 from app.drift import compare_baseline, is_billing_sensitive, normalize_live_resource
 
 
+logger = logging.getLogger(__name__)
 DELETE_EVENT = "Microsoft.Resources.ResourceDeleteSuccess"
 NAME_CLAIMS = (
     "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
@@ -87,7 +91,7 @@ def process_resource_event(
     subscription_ids: list[str] | None = None,
     iac_principal_ids: set[str] | None = None,
     database_path: str | None = None,
-) -> tuple[dict[str, Any] | None, bool]:
+) -> tuple[dict[str, Any], bool]:
     data = event.get("data") or {}
     resource_id = data.get("resourceUri") or event.get("subject")
     if not resource_id:
@@ -140,12 +144,29 @@ def process_resource_event(
         else:
             drift_state = "drift" if differences else "in_sync"
 
-    if drift_state != "drift":
-        return None, False
-
+    affected_resources = []
+    impact_analysis_status = "not_checked"
+    if drift_state == "drift":
+        if graph is None:
+            impact_analysis_status = "unavailable"
+        else:
+            try:
+                affected_resources = graph.get_affected_resources(
+                    resource_id, subscription_ids
+                )
+            except AzureError:
+                impact_analysis_status = "unavailable"
+                logger.exception(
+                    "Could not identify potentially affected resources for %s",
+                    resource_id,
+                )
+            else:
+                impact_analysis_status = "checked"
     differences = differences or {}
     billing_sensitive = is_billing_sensitive(differences)
-    if is_delete:
+    if drift_state != "drift":
+        severity = "low"
+    elif is_delete:
         severity = "critical"
     elif billing_sensitive or actor_classification == "out_of_band":
         severity = "high"
@@ -176,6 +197,8 @@ def process_resource_event(
         "differences": differences,
         "expected": expected,
         "actual": actual,
+        "affected_resources": affected_resources,
+        "impact_analysis_status": impact_analysis_status,
         "billing_sensitive": billing_sensitive,
         "billing_note": billing_note,
         "severity": severity,

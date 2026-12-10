@@ -61,6 +61,38 @@ function New-LocalSecret {
     return [System.BitConverter]::ToString($bytes).Replace("-", "").ToLowerInvariant()
 }
 
+function Get-BaselineCount {
+    param(
+        [string]$Python,
+        [string]$DatabasePath
+    )
+
+    $databaseFile = $DatabasePath
+    if (-not [System.IO.Path]::IsPathRooted($databaseFile)) {
+        $databaseFile = Join-Path $projectRoot $databaseFile
+    }
+    $code = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT COUNT(*) FROM baselines').fetchone()[0])"
+    $output = & $Python -c $code $databaseFile 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        return 0
+    }
+    return [int]("$output".Trim())
+}
+
+function Get-GitHubRepositoryKey {
+    param([string]$Url)
+
+    $match = [regex]::Match(
+        $Url.Trim(),
+        '^(?:https://github\.com/|git@github\.com:)([^/]+)/([^/]+?)(?:\.git)?/?$',
+        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
+    )
+    if (-not $match.Success) {
+        throw "Enter a GitHub repository URL such as https://github.com/owner/repository."
+    }
+    return ("{0}/{1}" -f $match.Groups[1].Value, $match.Groups[2].Value).ToLowerInvariant()
+}
+
 function Get-NgrokTunnelUrl {
     try {
         $response = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2
@@ -87,24 +119,6 @@ function Get-NgrokStartupDiagnostics {
         return "No ngrok output was captured."
     }
     return ($lines -join " ").Trim()
-}
-
-function Get-BaselineCount {
-    param(
-        [string]$Python,
-        [string]$DatabasePath
-    )
-
-    $databaseFile = $DatabasePath
-    if (-not [System.IO.Path]::IsPathRooted($databaseFile)) {
-        $databaseFile = Join-Path $projectRoot $databaseFile
-    }
-    $code = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT COUNT(*) FROM baselines').fetchone()[0])"
-    $output = & $Python -c $code $databaseFile 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        return 0
-    }
-    return [int]("$output".Trim())
 }
 
 if (-not $SubscriptionId) {
@@ -201,6 +215,38 @@ if (-not $terraformDirectory) {
 if (-not [System.IO.Path]::IsPathRooted($terraformDirectory)) {
     $terraformDirectory = Join-Path $projectRoot $terraformDirectory
 }
+
+$terraformRepositoryUrl = Get-DotEnvValue "TERRAFORM_REPOSITORY_URL"
+if (-not $terraformRepositoryUrl) {
+    $terraformRepositoryUrl = Read-Host "Enter your Terraform GitHub repository URL (saved in .env)"
+    if (-not $terraformRepositoryUrl.Trim()) {
+        throw "A Terraform GitHub repository URL is required."
+    }
+    $null = Get-GitHubRepositoryKey $terraformRepositoryUrl
+    Set-DotEnvValue "TERRAFORM_REPOSITORY_URL" $terraformRepositoryUrl
+    [System.IO.File]::WriteAllLines(
+        $envFile,
+        [string[]]$envLines.ToArray(),
+        [System.Text.UTF8Encoding]::new($false)
+    )
+}
+else {
+    $null = Get-GitHubRepositoryKey $terraformRepositoryUrl
+}
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    throw "Git is required to verify the configured Terraform repository."
+}
+if (-not (Test-Path $terraformDirectory -PathType Container)) {
+    throw "Terraform directory not found at '$terraformDirectory'. Set TERRAFORM_WORKING_DIRECTORY in .env."
+}
+$terraformRemoteUrl = & git -C $terraformDirectory remote get-url origin
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not read the Git origin for '$terraformDirectory'."
+}
+if ((Get-GitHubRepositoryKey $terraformRemoteUrl) -ne (Get-GitHubRepositoryKey $terraformRepositoryUrl)) {
+    throw "The local Terraform checkout does not match TERRAFORM_REPOSITORY_URL."
+}
+$env:TERRAFORM_REPOSITORY_URL = $terraformRepositoryUrl
 
 $baselineCount = Get-BaselineCount $python $databasePath
 $importBaseline = $RefreshBaseline -or $baselineCount -eq 0

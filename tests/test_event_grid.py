@@ -1,4 +1,9 @@
+import sqlite3
+
+from azure.core.exceptions import AzureError
+
 from app.database import (
+    get_event_stats,
     get_baseline,
     initialize_database,
     list_events,
@@ -22,7 +27,10 @@ def test_deleting_baselined_nsg_creates_critical_out_of_band_alert(tmp_path):
 
     class GraphMustNotBeQueried:
         def get_resource(self, *_):
-            raise AssertionError("Deleted resources should use the event, not ARG")
+            raise AssertionError("Deleted resources should use the event, not a live lookup")
+
+        def get_affected_resources(self, *_):
+            return []
 
     event = {
         "id": "nsg-delete-event",
@@ -82,13 +90,13 @@ def test_unbaselined_azure_resource_event_is_still_flagged(monkeypatch, tmp_path
 
     result = receive_event_grid_events([event])
 
-    assert result["processed"] == 0
-    assert result["ignored"] == 1
-    assert result["alerts"] == []
-    assert list_events(database_path=database_path) == []
+    assert result["processed"] == 1
+    assert result["ignored"] == 0
+    assert result["alerts"][0]["drift_state"] == "baseline_missing"
+    assert len(list_events(database_path=database_path)) == 1
 
 
-def test_approved_terraform_identity_is_not_reported_as_drift(tmp_path):
+def test_approved_terraform_identity_is_recorded_as_iac_not_drift(tmp_path):
     database_path = str(tmp_path / "driftwatch.db")
     initialize_database(database_path)
     resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app"
@@ -120,9 +128,10 @@ def test_approved_terraform_identity_is_not_reported_as_drift(tmp_path):
         database_path=database_path,
     )
 
-    assert alert is None
-    assert created is False
-    assert list_events(database_path=database_path) == []
+    assert alert["drift_state"] == "approved_iac"
+    assert alert["actor_classification"] == "approved_iac"
+    assert created is True
+    assert len(list_events(database_path=database_path)) == 1
 
 
 def test_approved_terraform_client_id_matches_when_object_id_is_also_present(tmp_path):
@@ -161,12 +170,13 @@ def test_approved_terraform_client_id_matches_when_object_id_is_also_present(tmp
         database_path=database_path,
     )
 
-    assert alert is None
-    assert created is False
-    assert list_events(database_path=database_path) == []
+    assert alert["drift_state"] == "approved_iac"
+    assert alert["actor_classification"] == "approved_iac"
+    assert created is True
+    assert len(list_events(database_path=database_path)) == 1
 
 
-def test_in_sync_resource_event_is_not_stored_as_drift(tmp_path):
+def test_in_sync_resource_event_is_recorded_without_confirmed_drift(tmp_path):
     database_path = str(tmp_path / "driftwatch.db")
     initialize_database(database_path)
     resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app"
@@ -199,9 +209,83 @@ def test_in_sync_resource_event_is_not_stored_as_drift(tmp_path):
         database_path=database_path,
     )
 
-    assert alert is None
-    assert created is False
-    assert list_events(database_path=database_path) == []
+    assert alert["drift_state"] == "in_sync"
+    assert alert["actor_classification"] == "out_of_band"
+    assert created is True
+    assert len(list_events(database_path=database_path)) == 1
+
+
+def test_event_stats_separate_confirmed_drift_iac_and_non_iac(tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    common = {
+        "resource_id": "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app",
+        "resource_type": "microsoft.network/networkSecurityGroups",
+        "event_type": "Microsoft.Resources.ResourceWriteSuccess",
+        "severity": "low",
+    }
+    for event_id, classification, drift_state in (
+        ("drift-event", "out_of_band", "drift"),
+        ("iac-event", "approved_iac", "approved_iac"),
+        ("portal-event", "out_of_band", "in_sync"),
+        ("unknown-event", "unclassified", "drift"),
+    ):
+        record_event({
+            **common,
+            "event_id": event_id,
+            "actor_classification": classification,
+            "drift_state": drift_state,
+        }, database_path)
+
+    assert get_event_stats(database_path) == {
+        "total": 4,
+        "confirmed_drift": 1,
+        "iac_changes": 1,
+        "non_iac_changes": 2,
+    }
+
+
+def test_impact_lookup_failure_does_not_drop_confirmed_drift(tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/disks/data"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_managed_disk",
+        "source_address": "azurerm_managed_disk.data",
+        "expected": {"disk_size_gb": 128},
+    }], database_path)
+
+    class GraphWithUnavailableImpact:
+        def get_resource(self, *_):
+            return {
+                "id": resource_id,
+                "type": "microsoft.compute/disks",
+                "properties": {"diskSizeGB": 256},
+            }
+
+        def get_affected_resources(self, *_):
+            raise AzureError("Resource Graph is temporarily unavailable")
+
+    event = {
+        "id": "impact-query-failure",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": resource_id,
+        "data": {"resourceUri": resource_id, "claims": {"oid": "human-id"}},
+    }
+
+    alert, created = process_resource_event(
+        event,
+        GraphWithUnavailableImpact(),
+        iac_principal_ids={"terraform-id"},
+        database_path=database_path,
+    )
+
+    assert created is True
+    assert alert["drift_state"] == "drift"
+    assert alert["affected_resources"] == []
+    assert alert["impact_analysis_status"] == "unavailable"
+    assert len(list_events(database_path=database_path)) == 1
 
 
 def test_nsg_security_rule_write_uses_parent_baseline(monkeypatch, tmp_path):
@@ -224,6 +308,9 @@ def test_nsg_security_rule_write_uses_parent_baseline(monkeypatch, tmp_path):
                 "type": "microsoft.network/networkSecurityGroups",
                 "properties": {"securityRules": [{"name": "allow-https"}]},
             }
+
+        def get_affected_resources(self, *_):
+            return []
 
     event = {
         "id": "nsg-rule-write-event",
@@ -271,6 +358,9 @@ def test_nsg_security_rule_delete_compares_parent_state(monkeypatch, tmp_path):
                 "type": "microsoft.network/networkSecurityGroups",
                 "properties": {"securityRules": []},
             }
+
+        def get_affected_resources(self, *_):
+            return []
 
     event = {
         "id": "nsg-rule-delete-event",
@@ -334,6 +424,17 @@ def test_changed_disk_event_is_persisted_and_deduplicated(monkeypatch, tmp_path)
                 "properties": {"diskSizeGB": 256},
             }
 
+        def get_affected_resources(self, requested_id, subscription_ids):
+            assert requested_id == resource_id
+            assert subscription_ids == ["sub-id"]
+            return [{
+                "id": f"{resource_id}/attachedVM",
+                "name": "attachedVM",
+                "type": "microsoft.compute/virtualMachines",
+                "label": "Virtual machine",
+                "relationship": "Uses managed disk",
+            }]
+
     monkeypatch.setattr("app.main.AzureGraph", FakeGraph)
     event = {
         "id": "change-event-1",
@@ -362,8 +463,11 @@ def test_changed_disk_event_is_persisted_and_deduplicated(monkeypatch, tmp_path)
         "expected": 128,
         "actual": 256,
     }
+    assert first["alerts"][0]["affected_resources"][0]["name"] == "attachedVM"
     assert duplicate["duplicates"] == 1
     assert len(rows) == 1
+    assert rows[0]["affected_resources"][0]["name"] == "attachedVM"
+    assert rows[0]["impact_analysis_status"] == "checked"
 
 
 def test_clear_logs_removes_events_but_keeps_baselines(monkeypatch, tmp_path):
@@ -391,3 +495,22 @@ def test_clear_logs_removes_events_but_keeps_baselines(monkeypatch, tmp_path):
     assert delete_alerts() == {"cleared": 1}
     assert list_events(database_path=database_path) == []
     assert get_baseline(resource_id, database_path) is not None
+
+
+def test_initialize_adds_impact_columns_to_existing_database(tmp_path):
+    database_path = str(tmp_path / "existing.db")
+    with sqlite3.connect(database_path) as connection:
+        connection.execute(
+            "CREATE TABLE events (event_id TEXT PRIMARY KEY, received_at TEXT, status TEXT)"
+        )
+
+    initialize_database(database_path)
+
+    with sqlite3.connect(database_path) as connection:
+        columns = {
+            column[1]
+            for column in connection.execute("PRAGMA table_info(events)").fetchall()
+        }
+
+    assert "affected_resources_json" in columns
+    assert "impact_analysis_status" in columns
