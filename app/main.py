@@ -21,7 +21,11 @@ from app.database import (
     replace_baselines,
     update_event_status,
 )
-from app.event_processor import normalize_event_resource_id, process_resource_event
+from app.event_processor import (
+    is_approved_iac_event,
+    normalize_event_resource_id,
+    process_resource_event,
+)
 from app.schemas import BaselineImport, EventStatusUpdate
 
 
@@ -211,7 +215,11 @@ def receive_event_grid_events(
 
         try:
             baseline_resource_id, _ = normalize_event_resource_id(resource_id)
-            if graph is None and get_baseline(baseline_resource_id) is not None:
+            has_baseline = get_baseline(baseline_resource_id) is not None
+            approved_iac_event = is_approved_iac_event(
+                event, settings.iac_id_set
+            )
+            if graph is None and (has_baseline or approved_iac_event):
                 graph = AzureGraph()
             alert, created = process_resource_event(
                 event,

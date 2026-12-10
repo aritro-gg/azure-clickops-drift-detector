@@ -94,6 +94,43 @@ def replace_baselines(
     return len(records)
 
 
+def upsert_baseline(
+    resource_id: str,
+    resource_type: str,
+    source_address: str,
+    expected: dict[str, Any],
+    database_path: str | None = None,
+) -> None:
+    if not expected:
+        raise ValueError("A baseline must include comparable expected values.")
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect(database_path) as connection:
+        connection.execute(
+            """INSERT INTO baselines
+               (resource_id, resource_type, source_address, expected_json, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(resource_id) DO UPDATE SET
+                   resource_type = excluded.resource_type,
+                   expected_json = excluded.expected_json,
+                   updated_at = excluded.updated_at""",
+            (
+                resource_id,
+                resource_type,
+                source_address,
+                json.dumps(expected, sort_keys=True),
+                now,
+            ),
+        )
+
+
+def delete_baseline(resource_id: str, database_path: str | None = None) -> None:
+    with _connect(database_path) as connection:
+        connection.execute(
+            "DELETE FROM baselines WHERE resource_id = ? COLLATE NOCASE",
+            (resource_id,),
+        )
+
+
 def get_baseline(
     resource_id: str, database_path: str | None = None
 ) -> dict[str, Any] | None:

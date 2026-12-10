@@ -3,7 +3,12 @@ from typing import Any
 
 from azure.core.exceptions import AzureError
 
-from app.database import get_baseline, record_event
+from app.database import (
+    delete_baseline,
+    get_baseline,
+    record_event,
+    upsert_baseline,
+)
 from app.drift import compare_baseline, is_billing_sensitive, normalize_live_resource
 
 
@@ -19,6 +24,11 @@ IDENTITY_CLAIMS = (
     "oid",
     "appid",
 )
+ARM_TO_TERRAFORM_TYPES = {
+    "microsoft.compute/disks": "azurerm_managed_disk",
+    "microsoft.compute/virtualmachines": "azurerm_linux_virtual_machine",
+    "microsoft.network/networksecuritygroups": "azurerm_network_security_group",
+}
 
 
 def _claim(claims: dict[str, Any], candidates: tuple[str, ...]) -> str | None:
@@ -36,6 +46,30 @@ def _claim_values(claims: dict[str, Any], candidates: tuple[str, ...]) -> set[st
         if value:
             values.add(str(value).casefold())
     return values
+
+
+def _actor_identity(data: dict[str, Any]) -> tuple[str | None, set[str]]:
+    claims = data.get("claims") or {}
+    actor_id = _claim(claims, IDENTITY_CLAIMS)
+    actor_ids = _claim_values(claims, IDENTITY_CLAIMS)
+    authorization = data.get("authorization") or {}
+    evidence = authorization.get("evidence") or {}
+    if not actor_id:
+        actor_id = evidence.get("principalId")
+    if actor_id:
+        actor_ids.add(str(actor_id).casefold())
+    principal_id = evidence.get("principalId")
+    if principal_id:
+        actor_ids.add(str(principal_id).casefold())
+    return (str(actor_id) if actor_id else None), actor_ids
+
+
+def is_approved_iac_event(
+    event: dict[str, Any], iac_principal_ids: set[str] | None
+) -> bool:
+    _, actor_ids = _actor_identity(event.get("data") or {})
+    approved_ids = {item.casefold() for item in (iac_principal_ids or set())}
+    return bool(actor_ids & approved_ids)
 
 
 def _operation_name(data: dict[str, Any]) -> str | None:
@@ -103,17 +137,7 @@ def process_resource_event(
     is_delete = event_type == DELETE_EVENT and not is_nsg_security_rule_event
     claims = data.get("claims") or {}
     actor = _claim(claims, NAME_CLAIMS) or data.get("caller")
-    actor_id = _claim(claims, IDENTITY_CLAIMS)
-    actor_ids = _claim_values(claims, IDENTITY_CLAIMS)
-    authorization = data.get("authorization") or {}
-    evidence = authorization.get("evidence") or {}
-    if not actor_id:
-        actor_id = evidence.get("principalId")
-    if actor_id:
-        actor_ids.add(str(actor_id).casefold())
-    principal_id = evidence.get("principalId")
-    if principal_id:
-        actor_ids.add(str(principal_id).casefold())
+    actor_id, actor_ids = _actor_identity(data)
 
     approved_ids = {item.casefold() for item in (iac_principal_ids or set())}
     if not actor_ids or not approved_ids:
@@ -123,12 +147,48 @@ def process_resource_event(
     else:
         actor_classification = "out_of_band"
 
-    current_resource = (
-        graph.get_resource(resource_id, subscription_ids)
-        if baseline and not is_delete and actor_classification != "approved_iac"
-        else None
+    terraform_type = ARM_TO_TERRAFORM_TYPES.get(
+        (_resource_type_from_id(resource_id) or "").casefold()
     )
-    actual = normalize_live_resource(current_resource) if current_resource else None
+    current_resource = None
+    actual = None
+    if actor_classification == "approved_iac" and terraform_type:
+        if is_delete:
+            delete_baseline(resource_id, database_path)
+        else:
+            if graph is None:
+                raise RuntimeError("Azure resource access is required to refresh the IaC baseline.")
+            current_resource = graph.get_resource(resource_id, subscription_ids)
+            if current_resource is None:
+                raise RuntimeError(
+                    f"Azure returned no current resource for approved IaC change {resource_id}."
+                )
+            actual = normalize_live_resource(current_resource)
+            if not actual:
+                raise RuntimeError(
+                    f"Azure returned no comparable values for approved IaC change {resource_id}."
+                )
+            baseline_resource_type = (baseline or {}).get("resource_type") or terraform_type
+            if (
+                baseline_resource_type == "azurerm_linux_virtual_machine"
+                and terraform_type == "azurerm_linux_virtual_machine"
+            ):
+                properties = current_resource.get("properties") or {}
+                storage_profile = properties.get("storageProfile") or {}
+                os_disk = storage_profile.get("osDisk") or {}
+                if str(os_disk.get("osType", "")).casefold() == "windows":
+                    baseline_resource_type = "azurerm_windows_virtual_machine"
+            upsert_baseline(
+                resource_id=resource_id,
+                resource_type=baseline_resource_type,
+                source_address=(baseline or {}).get("source_address", "approved_iac_event"),
+                expected=actual,
+                database_path=database_path,
+            )
+            baseline = get_baseline(resource_id, database_path)
+    elif baseline and not is_delete:
+        current_resource = graph.get_resource(resource_id, subscription_ids)
+        actual = normalize_live_resource(current_resource) if current_resource else None
     expected = baseline["expected"] if baseline else None
 
     if actor_classification == "approved_iac":

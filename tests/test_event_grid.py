@@ -107,9 +107,17 @@ def test_approved_terraform_identity_is_recorded_as_iac_not_drift(tmp_path):
         "expected": {"security_rules": []},
     }], database_path)
 
-    class GraphMustNotBeQueried:
-        def get_resource(self, *_):
-            raise AssertionError("Approved Terraform events should not be diffed")
+    class LiveGraph:
+        def get_resource(self, requested_id, _):
+            assert requested_id == resource_id
+            return {
+                "id": resource_id,
+                "type": "microsoft.network/networkSecurityGroups",
+                "properties": {"securityRules": [{
+                    "name": "allow-https",
+                    "properties": {"priority": 220},
+                }]},
+            }
 
     event = {
         "id": "terraform-change-event",
@@ -123,13 +131,18 @@ def test_approved_terraform_identity_is_recorded_as_iac_not_drift(tmp_path):
 
     alert, created = process_resource_event(
         event,
-        GraphMustNotBeQueried(),
+        LiveGraph(),
         iac_principal_ids={"terraform-object-id"},
         database_path=database_path,
     )
 
     assert alert["drift_state"] == "approved_iac"
     assert alert["actor_classification"] == "approved_iac"
+    assert alert["expected"] == {"security_rules": [{
+        "name": "allow-https",
+        "priority": 220,
+    }]}
+    assert get_baseline(resource_id, database_path)["expected"] == alert["expected"]
     assert created is True
     assert len(list_events(database_path=database_path)) == 1
 
@@ -145,9 +158,14 @@ def test_approved_terraform_client_id_matches_when_object_id_is_also_present(tmp
         "expected": {"security_rules": []},
     }], database_path)
 
-    class GraphMustNotBeQueried:
-        def get_resource(self, *_):
-            raise AssertionError("Approved Terraform events should not be diffed")
+    class LiveGraph:
+        def get_resource(self, requested_id, _):
+            assert requested_id == resource_id
+            return {
+                "id": resource_id,
+                "type": "microsoft.network/networkSecurityGroups",
+                "properties": {"securityRules": []},
+            }
 
     event = {
         "id": "terraform-client-id-event",
@@ -165,7 +183,7 @@ def test_approved_terraform_client_id_matches_when_object_id_is_also_present(tmp
 
     alert, created = process_resource_event(
         event,
-        GraphMustNotBeQueried(),
+        LiveGraph(),
         iac_principal_ids={"terraform-client-id"},
         database_path=database_path,
     )
@@ -174,6 +192,80 @@ def test_approved_terraform_client_id_matches_when_object_id_is_also_present(tmp
     assert alert["actor_classification"] == "approved_iac"
     assert created is True
     assert len(list_events(database_path=database_path)) == 1
+
+
+def test_approved_iac_event_adds_new_resource_to_baseline(monkeypatch, tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/disks/newdisk"
+    monkeypatch.setattr("app.main.settings.database_path", database_path)
+    monkeypatch.setattr("app.main.settings.azure_subscription_ids", "sub-id")
+    monkeypatch.setattr("app.main.settings.iac_principal_ids", "terraform-object-id")
+    monkeypatch.setattr("app.main.settings.event_grid_webhook_key", "")
+
+    class LiveGraph:
+        def __init__(self):
+            pass
+
+        def get_resource(self, requested_id, subscription_ids):
+            assert requested_id == resource_id
+            assert subscription_ids == ["sub-id"]
+            return {
+                "id": resource_id,
+                "type": "microsoft.compute/disks",
+                "sku": {"name": "Premium_LRS"},
+                "properties": {"diskSizeGB": 64},
+            }
+
+    monkeypatch.setattr("app.main.AzureGraph", LiveGraph)
+    event = {
+        "id": "terraform-create-disk-event",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": resource_id,
+        "data": {"resourceUri": resource_id, "claims": {"oid": "terraform-object-id"}},
+    }
+
+    result = receive_event_grid_events([event])
+
+    assert result["processed"] == 1
+    assert result["alerts"][0]["drift_state"] == "approved_iac"
+    assert get_baseline(resource_id, database_path)["expected"] == {
+        "disk_size_gb": 64,
+        "sku": "Premium_LRS",
+    }
+
+
+def test_approved_iac_delete_removes_resource_from_baseline(tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/disks/data"
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": "azurerm_managed_disk",
+        "source_address": "azurerm_managed_disk.data",
+        "expected": {"disk_size_gb": 128},
+    }], database_path)
+
+    class GraphMustNotBeQueried:
+        def get_resource(self, *_):
+            raise AssertionError("Deleted resources should not be fetched")
+
+    event = {
+        "id": "terraform-delete-disk-event",
+        "eventType": "Microsoft.Resources.ResourceDeleteSuccess",
+        "subject": resource_id,
+        "data": {"resourceUri": resource_id, "claims": {"oid": "terraform-object-id"}},
+    }
+    alert, created = process_resource_event(
+        event,
+        GraphMustNotBeQueried(),
+        iac_principal_ids={"terraform-object-id"},
+        database_path=database_path,
+    )
+
+    assert alert["drift_state"] == "approved_iac"
+    assert created is True
+    assert get_baseline(resource_id, database_path) is None
 
 
 def test_in_sync_resource_event_is_recorded_without_confirmed_drift(tmp_path):
