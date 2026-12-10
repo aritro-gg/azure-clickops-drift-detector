@@ -70,7 +70,11 @@ def test_dashboard_renders_four_event_categories(monkeypatch):
     assert "Resolve" not in html
 
     event["actor_classification"] = "unclassified"
-    event["affected_resources"] *= 6
+    event["affected_resources"] = [
+        {**event["affected_resources"][0], "name": f"vm-{index}"}
+        for index in range(6)
+    ]
     html = main.dashboard(request).body.decode("utf-8")
     assert "Mismatch (source unconfirmed)" in html
-    assert "More resources may be linked; showing the first 5." in html
+    assert "vm-5" in html
+    assert "More resources may be linked; showing the first 5." not in html

@@ -134,16 +134,13 @@
                 <details class="affected-details">
                   <summary>{{ event.affected_resources|length }} linked resource{{ '' if event.affected_resources|length == 1 else 's' }}</summary>
                   <ul>
-                    {% for resource in event.affected_resources[:5] %}
+                    {% for resource in event.affected_resources %}
                     <li>
                       <strong>{{ resource.name }}</strong>
                       <span>{{ resource.label }} - {{ resource.relationship }}</span>
                       <code title="{{ resource.id }}">{{ resource.id }}</code>
                     </li>
                     {% endfor %}
-                    {% if event.affected_resources|length > 5 %}
-                    <li class="more-affected">More resources may be linked; showing the first 5.</li>
-                    {% endif %}
                   </ul>
                 </details>
                 {% elif event.impact_analysis_status == 'unavailable' %}
