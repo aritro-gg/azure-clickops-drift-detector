@@ -8,6 +8,7 @@ def test_extracts_supported_resources_from_nested_terraform_state():
                 "resources": [
                     {
                         "address": "azurerm_managed_disk.data",
+                        "mode": "managed",
                         "type": "azurerm_managed_disk",
                         "values": {
                             "id": "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/disks/data",
@@ -17,18 +18,29 @@ def test_extracts_supported_resources_from_nested_terraform_state():
                     },
                     {
                         "address": "azurerm_network_security_group.web",
+                        "mode": "managed",
                         "type": "azurerm_network_security_group",
                         "values": {
                             "id": "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/web",
                             "security_rule": [{"name": "Allow-HTTPS", "priority": 200}],
                         },
-                    }
+                    },
+                    {
+                        "address": "data.azurerm_network_security_group.web",
+                        "mode": "data",
+                        "type": "azurerm_network_security_group",
+                        "values": {
+                            "id": "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/web",
+                            "security_rule": [{"name": "Allow-HTTPS", "priority": 250}],
+                        },
+                    },
                 ],
                 "child_modules": [
                     {
                         "resources": [
                             {
                                 "address": "module.vm.azurerm_linux_virtual_machine.app",
+                                "mode": "managed",
                                 "type": "azurerm_linux_virtual_machine",
                                 "values": {
                                     "id": "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/virtualMachines/app",

@@ -19,6 +19,8 @@ def extract_baselines(state: dict[str, Any]) -> list[dict[str, Any]]:
 
     def visit_module(module: dict[str, Any]) -> None:
         for resource in module.get("resources", []) or []:
+            if resource.get("mode") != "managed":
+                continue
             resource_type = resource.get("type", "")
             if resource_type not in SUPPORTED_TERRAFORM_TYPES:
                 continue
