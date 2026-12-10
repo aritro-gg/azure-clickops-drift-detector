@@ -1,3 +1,7 @@
+import json
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.resourcegraph import ResourceGraphClient
 from azure.mgmt.resourcegraph.models import QueryRequest
@@ -15,7 +19,8 @@ RESOURCE_LABELS = {
 
 class AzureGraph:
     def __init__(self):
-        self.client = ResourceGraphClient(DefaultAzureCredential())
+        self.credential = DefaultAzureCredential()
+        self.client = ResourceGraphClient(self.credential)
 
     def query(self, kusto_query: str, subscription_ids: list[str] | None = None) -> list[dict]:
         subs = subscription_ids or settings.subscription_ids
@@ -33,15 +38,20 @@ class AzureGraph:
     def get_resource(
         self, resource_id: str, subscription_ids: list[str] | None = None
     ) -> dict | None:
-        resource_id = resource_id.replace("\\", "\\\\").replace("'", "\\'")
-        query = (
-            "Resources "
-            f"| where tolower(id) == tolower('{resource_id}') "
-            "| project id, type, name, location, sku, properties "
-            "| limit 1"
+        token = self.credential.get_token(
+            "https://management.azure.com/.default"
+        ).token
+        request = Request(
+            f"https://management.azure.com{resource_id}?api-version=2021-04-01",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         )
-        rows = self.query(query, subscription_ids)
-        return rows[0] if rows else None
+        try:
+            with urlopen(request, timeout=10) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
 
     def get_affected_resources(
         self, resource_id: str, subscription_ids: list[str] | None = None

@@ -1,4 +1,61 @@
+import json
+from urllib.error import HTTPError
+
 from app.azure_client import AzureGraph
+
+
+def test_get_resource_reads_current_resource_from_arm(monkeypatch):
+    resource_id = (
+        "/subscriptions/s/resourceGroups/r/providers/"
+        "Microsoft.Network/networkSecurityGroups/app"
+    )
+    expected_resource = {
+        "id": resource_id,
+        "type": "microsoft.network/networkSecurityGroups",
+        "properties": {"securityRules": [{"name": "updated-rule", "properties": {"priority": 210}}]},
+    }
+
+    class Credential:
+        def get_token(self, scope):
+            assert scope == "https://management.azure.com/.default"
+            return type("Token", (), {"token": "access-token"})()
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return None
+
+        def read(self):
+            return json.dumps(expected_resource).encode()
+
+    def fake_urlopen(request, timeout):
+        assert request.full_url == f"https://management.azure.com{resource_id}?api-version=2021-04-01"
+        assert request.get_header("Authorization") == "Bearer access-token"
+        assert timeout == 10
+        return Response()
+
+    monkeypatch.setattr("app.azure_client.urlopen", fake_urlopen)
+    graph = object.__new__(AzureGraph)
+    graph.credential = Credential()
+
+    assert graph.get_resource(resource_id) == expected_resource
+
+
+def test_get_resource_returns_none_when_arm_resource_is_missing(monkeypatch):
+    class Credential:
+        def get_token(self, _):
+            return type("Token", (), {"token": "access-token"})()
+
+    def missing_resource(*_, **__):
+        raise HTTPError("https://management.azure.com/resource", 404, "Not Found", {}, None)
+
+    monkeypatch.setattr("app.azure_client.urlopen", missing_resource)
+    graph = object.__new__(AzureGraph)
+    graph.credential = Credential()
+
+    assert graph.get_resource("/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/disks/missing") is None
 
 
 def test_nsg_impact_query_includes_subnets_interfaces_and_vms(monkeypatch):

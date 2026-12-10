@@ -1,6 +1,5 @@
 param(
-    [string]$SubscriptionId,
-    [switch]$RefreshBaseline
+    [string]$SubscriptionId
 )
 
 $ErrorActionPreference = "Stop"
@@ -59,38 +58,6 @@ function New-LocalSecret {
         $generator.Dispose()
     }
     return [System.BitConverter]::ToString($bytes).Replace("-", "").ToLowerInvariant()
-}
-
-function Get-BaselineCount {
-    param(
-        [string]$Python,
-        [string]$DatabasePath
-    )
-
-    $databaseFile = $DatabasePath
-    if (-not [System.IO.Path]::IsPathRooted($databaseFile)) {
-        $databaseFile = Join-Path $projectRoot $databaseFile
-    }
-    $code = "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); print(c.execute('SELECT COUNT(*) FROM baselines').fetchone()[0])"
-    $output = & $Python -c $code $databaseFile 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        return 0
-    }
-    return [int]("$output".Trim())
-}
-
-function Get-GitHubRepositoryKey {
-    param([string]$Url)
-
-    $match = [regex]::Match(
-        $Url.Trim(),
-        '^(?:https://github\.com/|git@github\.com:)([^/]+)/([^/]+?)(?:\.git)?/?$',
-        [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
-    )
-    if (-not $match.Success) {
-        throw "Enter a GitHub repository URL such as https://github.com/owner/repository."
-    }
-    return ("{0}/{1}" -f $match.Groups[1].Value, $match.Groups[2].Value).ToLowerInvariant()
 }
 
 function Get-NgrokTunnelUrl {
@@ -182,7 +149,6 @@ if (-not (Get-DotEnvValue "DATABASE_PATH")) {
 $env:AZURE_SUBSCRIPTION_IDS = $SubscriptionId
 $env:EVENT_GRID_WEBHOOK_KEY = $eventKey
 $env:BASELINE_API_KEY = $baselineKey
-$databasePath = Get-DotEnvValue "DATABASE_PATH"
 
 $systemPython = (Get-Command python -ErrorAction Stop).Source
 $venvPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
@@ -210,61 +176,33 @@ if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
 }
 $terraformDirectory = Get-DotEnvValue "TERRAFORM_WORKING_DIRECTORY"
 if (-not $terraformDirectory) {
-    $terraformDirectory = Join-Path (Split-Path $projectRoot -Parent) "azure-infra\environments\test"
+    $terraformDirectory = Read-Host "Enter the local path to your Terraform working directory (saved in .env)"
+    if (-not $terraformDirectory.Trim()) {
+        throw "A local Terraform working directory is required."
+    }
+    $terraformDirectory = $terraformDirectory.Trim()
+    if ($terraformDirectory.Length -ge 2 -and
+        (($terraformDirectory.StartsWith('"') -and $terraformDirectory.EndsWith('"')) -or
+        ($terraformDirectory.StartsWith("'") -and $terraformDirectory.EndsWith("'")))) {
+        $terraformDirectory = $terraformDirectory.Substring(1, $terraformDirectory.Length - 2)
+    }
 }
 if (-not [System.IO.Path]::IsPathRooted($terraformDirectory)) {
     $terraformDirectory = Join-Path $projectRoot $terraformDirectory
 }
-
-$terraformRepositoryUrl = Get-DotEnvValue "TERRAFORM_REPOSITORY_URL"
-if (-not $terraformRepositoryUrl) {
-    $terraformRepositoryUrl = Read-Host "Enter your Terraform GitHub repository URL (saved in .env)"
-    if (-not $terraformRepositoryUrl.Trim()) {
-        throw "A Terraform GitHub repository URL is required."
-    }
-    $null = Get-GitHubRepositoryKey $terraformRepositoryUrl
-    Set-DotEnvValue "TERRAFORM_REPOSITORY_URL" $terraformRepositoryUrl
-    [System.IO.File]::WriteAllLines(
-        $envFile,
-        [string[]]$envLines.ToArray(),
-        [System.Text.UTF8Encoding]::new($false)
-    )
+if (-not (Test-Path -LiteralPath $terraformDirectory -PathType Container)) {
+    throw "Terraform directory not found at '$terraformDirectory'."
 }
-else {
-    $null = Get-GitHubRepositoryKey $terraformRepositoryUrl
+if (-not (Get-Command terraform -ErrorAction SilentlyContinue)) {
+    throw "Terraform is required to import the baseline from '$terraformDirectory'."
 }
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-    throw "Git is required to verify the configured Terraform repository."
-}
-if (-not (Test-Path $terraformDirectory -PathType Container)) {
-    throw "Terraform directory not found at '$terraformDirectory'. Set TERRAFORM_WORKING_DIRECTORY in .env."
-}
-$terraformRemoteUrl = & git -C $terraformDirectory remote get-url origin
-if ($LASTEXITCODE -ne 0) {
-    throw "Could not read the Git origin for '$terraformDirectory'."
-}
-if ((Get-GitHubRepositoryKey $terraformRemoteUrl) -ne (Get-GitHubRepositoryKey $terraformRepositoryUrl)) {
-    throw "The local Terraform checkout does not match TERRAFORM_REPOSITORY_URL."
-}
-$env:TERRAFORM_REPOSITORY_URL = $terraformRepositoryUrl
-
-$baselineCount = Get-BaselineCount $python $databasePath
-$importBaseline = $RefreshBaseline -or $baselineCount -eq 0
-if ($RefreshBaseline -and $baselineCount -gt 0) {
-    $confirmation = Read-Host "This replaces the current baseline. Continue after an approved Terraform apply? (y/N)"
-    if ($confirmation -notmatch "^(y|yes)$") {
-        Write-Host "Baseline refresh cancelled."
-        exit 0
-    }
-}
-if ($importBaseline) {
-    if (-not (Test-Path $terraformDirectory -PathType Container)) {
-        throw "Terraform directory not found at '$terraformDirectory'. Set TERRAFORM_WORKING_DIRECTORY in .env."
-    }
-    if (-not (Get-Command terraform -ErrorAction SilentlyContinue)) {
-        throw "Terraform is required to import the initial baseline."
-    }
-}
+$terraformDirectory = (Resolve-Path -LiteralPath $terraformDirectory).Path
+Set-DotEnvValue "TERRAFORM_WORKING_DIRECTORY" $terraformDirectory
+[System.IO.File]::WriteAllLines(
+    $envFile,
+    [string[]]$envLines.ToArray(),
+    [System.Text.UTF8Encoding]::new($false)
+)
 
 $accountOutput = & az account show --subscription $SubscriptionId --output none 2>$null
 if ($LASTEXITCODE -ne 0) {
@@ -326,29 +264,27 @@ try {
         Write-Host "Using the web app already running on port 8000."
     }
 
-    if ($importBaseline) {
-        Write-Host "Importing the Terraform baseline..."
-        $stateFile = Join-Path ([System.IO.Path]::GetTempPath()) "driftwatch-$([guid]::NewGuid().ToString('N')).json"
+    Write-Host "Refreshing the baseline from Terraform state in '$terraformDirectory'..."
+    $stateFile = Join-Path ([System.IO.Path]::GetTempPath()) "driftwatch-$([guid]::NewGuid().ToString('N')).json"
+    try {
+        Push-Location $terraformDirectory
         try {
-            Push-Location $terraformDirectory
-            try {
-                & terraform show -json | Set-Content -Path $stateFile -Encoding utf8
-                if ($LASTEXITCODE -ne 0) {
-                    throw "terraform show failed in '$terraformDirectory'."
-                }
-            }
-            finally {
-                Pop-Location
-            }
-            & $python -m app.baseline_import --state-json $stateFile --endpoint "http://127.0.0.1:8000/api/baselines"
+            & terraform show -json | Set-Content -Path $stateFile -Encoding utf8
             if ($LASTEXITCODE -ne 0) {
-                throw "Terraform baseline import failed."
+                throw "terraform show failed in '$terraformDirectory'."
             }
         }
         finally {
-            if (Test-Path $stateFile) {
-                Remove-Item -LiteralPath $stateFile -Force
-            }
+            Pop-Location
+        }
+        & $python -m app.baseline_import --state-json $stateFile --endpoint "http://127.0.0.1:8000/api/baselines"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Terraform baseline import failed."
+        }
+    }
+    finally {
+        if (Test-Path $stateFile) {
+            Remove-Item -LiteralPath $stateFile -Force
         }
     }
 

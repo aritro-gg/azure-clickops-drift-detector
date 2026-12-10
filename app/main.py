@@ -31,6 +31,8 @@ RESOURCE_CHANGE_EVENTS = {
     "Microsoft.Resources.ResourceDeleteSuccess",
     "Microsoft.Resources.ResourceActionSuccess",
 }
+WATCHER_SYSTEM_TOPIC_NAME = "eg-azure-drift-watch-prod"
+WATCHER_EVENT_SUBSCRIPTION_NAME = "azure-drift-watch"
 APP_DIR = Path(__file__).parent
 EMAIL_PATTERN = re.compile(
     r"[A-Z0-9.!$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+",
@@ -70,6 +72,22 @@ def _display_resource_type(resource_type: str | None) -> str:
         resource_type.casefold(),
         resource_type.rsplit("/", 1)[-1].replace("_", " ").title(),
     )
+
+
+def _is_watcher_subscription_resource(resource_id: str) -> bool:
+    segments = [segment.casefold() for segment in resource_id.strip("/").split("/") if segment]
+    for index, segment in enumerate(segments):
+        if (
+            segment == "providers"
+            and index + 6 == len(segments)
+            and segments[index + 1] == "microsoft.eventgrid"
+            and segments[index + 2] == "systemtopics"
+            and segments[index + 3] == WATCHER_SYSTEM_TOPIC_NAME.casefold()
+            and segments[index + 4] == "eventsubscriptions"
+            and segments[index + 5] == WATCHER_EVENT_SUBSCRIPTION_NAME.casefold()
+        ):
+            return True
+    return False
 
 
 @asynccontextmanager
@@ -186,9 +204,12 @@ def receive_event_grid_events(
         if not (data.get("resourceUri") or event.get("subject")):
             ignored += 1
             continue
+        resource_id = data.get("resourceUri") or event.get("subject")
+        if _is_watcher_subscription_resource(resource_id):
+            ignored += 1
+            continue
 
         try:
-            resource_id = data.get("resourceUri") or event.get("subject")
             baseline_resource_id, _ = normalize_event_resource_id(resource_id)
             if graph is None and get_baseline(baseline_resource_id) is not None:
                 graph = AzureGraph()

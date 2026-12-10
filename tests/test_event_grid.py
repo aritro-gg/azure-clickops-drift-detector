@@ -398,6 +398,50 @@ def test_event_grid_subscription_validation(monkeypatch):
     assert result == {"validationResponse": "challenge-123"}
 
 
+def test_watcher_event_subscription_write_is_ignored(monkeypatch, tmp_path):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    monkeypatch.setattr("app.main.settings.database_path", database_path)
+    monkeypatch.setattr("app.main.settings.event_grid_webhook_key", "")
+
+    class GraphMustNotBeCreated:
+        def __init__(self):
+            raise AssertionError("The watcher's own Event Grid write should be ignored")
+
+    monkeypatch.setattr("app.main.AzureGraph", GraphMustNotBeCreated)
+    resource_id = (
+        "/subscriptions/s/resourceGroups/Default-EventGrid/providers/"
+        "Microsoft.EventGrid/systemTopics/eg-azure-drift-watch-prod/"
+        "eventSubscriptions/azure-drift-watch"
+    )
+    result = receive_event_grid_events([{
+        "id": "watcher-subscription-write",
+        "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        "subject": resource_id,
+        "data": {"resourceUri": resource_id},
+    }])
+
+    assert result == {
+        "processed": 0,
+        "duplicates": 0,
+        "ignored": 1,
+        "alerts": [],
+    }
+    assert list_events(database_path=database_path) == []
+
+
+def test_other_event_grid_subscription_writes_are_not_suppressed():
+    from app.main import _is_watcher_subscription_resource
+
+    resource_id = (
+        "/subscriptions/s/resourceGroups/r/providers/"
+        "Microsoft.EventGrid/systemTopics/other-topic/"
+        "eventSubscriptions/another-subscription"
+    )
+
+    assert _is_watcher_subscription_resource(resource_id) is False
+
+
 def test_changed_disk_event_is_persisted_and_deduplicated(monkeypatch, tmp_path):
     database_path = str(tmp_path / "driftwatch.db")
     initialize_database(database_path)
