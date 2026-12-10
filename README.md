@@ -52,7 +52,7 @@ The subscription ID is used only for that run and is not saved to `.env` or the 
   The Azure Event Grid system topic is named `eg-azure-drift-watch-prod`.
 - Opens the dashboard at http://127.0.0.1:8000.
 
-Keep the launcher terminal open while using the app. Press Ctrl+C to stop the processes it started. It reuses an existing healthy app or ngrok tunnel when available.
+Keep the launcher terminal open while using the app. Press Ctrl+C to stop the processes it started. On launch, it restarts an existing app server only when that process uses this project's virtual environment and Uvicorn entry point, ensuring current code and settings are loaded; if another process owns port 8000, stop it before launching. It reuses an existing healthy ngrok tunnel when available.
 
 The `.env` file contains local secrets and is ignored by Git. Copy `.env.example` when setting up the project, keep real values only in `.env`, and never commit that file. The launcher does not print generated keys. Azure sign-in needs Reader access for Resource Graph and permission to manage Event Grid subscriptions.
 
@@ -60,7 +60,15 @@ The `.env` file contains local secrets and is ignored by Git. Copy `.env.example
 
 On first launch, the launcher asks for the local path to the Terraform working directory in your separate `azure-infra` repository and saves it as `TERRAFORM_WORKING_DIRECTORY` in this app's `.env`. The folder must contain initialized Terraform state and the Terraform CLI must be available on `PATH`. You can edit `TERRAFORM_WORKING_DIRECTORY` in `.env` to change the folder later.
 
-Each time you run `start.ps1`, it runs `terraform show -json` in that directory and replaces the app's baseline with supported managed resources in the current state. Terraform data sources (`mode: data`) are excluded. The app does not run `terraform plan` or evaluate data blocks, so a data source's plan-time read cannot itself update the baseline. This reads persisted state; it does not run `terraform apply`, pull Terraform code, or refresh state from Azure. Make and apply infrastructure changes in the separate Terraform repository first, then start this app to sync the applied managed state as the new baseline. Do not start the app against an unreviewed state, because the imported state becomes the expected baseline.
+Each time you run `start.ps1`, it runs `terraform show -json` in that directory and replaces the app's baseline with supported managed resources in the current state. Terraform data sources (`mode: data`) are excluded. The app does not run `terraform plan` or evaluate data blocks, so a data source's plan-time read cannot itself update the baseline. This startup import reads persisted state; it does not run `terraform apply`, pull Terraform code, or refresh state from Azure. Do not start the app against an unreviewed state, because the imported state becomes the expected baseline.
+
+To import the local Terraform state automatically after every successful apply, run applies through `terraform-apply.ps1` from this repository instead of running raw `terraform apply`:
+
+```powershell
+.\terraform-apply.ps1
+```
+
+The wrapper runs `terraform apply` in the configured external Terraform directory, then imports the resulting state only if apply succeeds. Pass Terraform flags with `-TerraformArguments`, for example `.\terraform-apply.ps1 -TerraformArguments @("-auto-approve")`. If the apply succeeds but the app is unavailable during the import, start the app and retry the import without applying again using `.\terraform-apply.ps1 -ImportOnly`. The Terraform project remains in its separate directory; the wrapper does not copy or modify its configuration.
 
 While the app is running, successful Azure change events from a principal in `IAC_PRINCIPAL_IDS` also refresh the matching supported resource's baseline from its current Azure state. New supported resources are added and Terraform-deleted resources are removed. Azure sends events per resource, not one event for the whole Terraform apply, so these baseline updates happen incrementally as each resource operation succeeds. Manual changes from other principals do not update the baseline.
 

@@ -160,7 +160,7 @@ if (-not (Test-Path $venvPython)) {
     }
 }
 $dependencyCheckCode = "import importlib.metadata as m,sys; installed={d.metadata.get('Name','').lower().replace('_','-') for d in m.distributions()}; required={'fastapi','uvicorn','pydantic-settings','azure-identity','azure-mgmt-resourcegraph'}; sys.exit(not required.issubset(installed))"
-$dependencyCheck = & $venvPython -c $dependencyCheckCode 2>$null
+& $venvPython -c $dependencyCheckCode 2>$null | Out-Null
 $dependencyCheckExitCode = $LASTEXITCODE
 if ($dependencyCheckExitCode -ne 0) {
     Write-Host "Installing app dependencies..."
@@ -224,44 +224,70 @@ $ngrokStderrPath = $null
 $tunnelUrl = $null
 $eventEndpoint = $null
 try {
-    $appAlreadyRunning = $false
-    try {
-        $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -TimeoutSec 2
-        $appAlreadyRunning = $health.status -eq "ok"
+    $existingListeners = @(
+        Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue
+    )
+    $ownerIds = @($existingListeners | Select-Object -ExpandProperty OwningProcess -Unique)
+    foreach ($ownerId in $ownerIds) {
+        $existingProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $ownerId"
+        $expectedPythonPath = [System.IO.Path]::GetFullPath($python)
+        $existingPythonPath = if ($existingProcess.ExecutablePath) {
+            [System.IO.Path]::GetFullPath($existingProcess.ExecutablePath)
+        } else {
+            ""
+        }
+        if (
+            -not [System.String]::Equals(
+                $existingPythonPath,
+                $expectedPythonPath,
+                [System.StringComparison]::OrdinalIgnoreCase
+            ) -or
+            $existingProcess.CommandLine -notmatch "(?i)\buvicorn\b.*\bapp\.main:app\b"
+        ) {
+            throw "Port 8000 is used by another process (PID $ownerId). Stop it before starting this app."
+        }
+        Write-Host "Restarting the existing app server (PID $ownerId) to load current code and settings..."
+        Stop-Process -Id ([int]$ownerId) -Force
     }
-    catch {
-        $appAlreadyRunning = $false
+    if ($ownerIds.Count -gt 0) {
+        $listenerStopped = $false
+        for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            $listeners = @(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue)
+            if ($listeners.Count -eq 0) {
+                $listenerStopped = $true
+                break
+            }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $listenerStopped) {
+            throw "The previous app server did not release port 8000."
+        }
     }
 
-    if (-not $appAlreadyRunning) {
-        $serverProcess = Start-Process `
-            -FilePath $python `
-            -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000") `
-            -WorkingDirectory $projectRoot `
-            -PassThru `
-            -NoNewWindow
-        $ready = $false
-        for ($attempt = 0; $attempt -lt 60; $attempt++) {
-            if ($serverProcess.HasExited) {
-                throw "The web app stopped during startup. Check the error shown above."
-            }
-            try {
-                $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -TimeoutSec 2
-                if ($health.status -eq "ok") {
-                    $ready = $true
-                    break
-                }
-            }
-            catch {
-                Start-Sleep -Seconds 1
+    $serverProcess = Start-Process `
+        -FilePath $python `
+        -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8000") `
+        -WorkingDirectory $projectRoot `
+        -PassThru `
+        -NoNewWindow
+    $ready = $false
+    for ($attempt = 0; $attempt -lt 60; $attempt++) {
+        if ($serverProcess.HasExited) {
+            throw "The web app stopped during startup. Check the error shown above."
+        }
+        try {
+            $health = Invoke-RestMethod -Uri "http://127.0.0.1:8000/health" -TimeoutSec 2
+            if ($health.status -eq "ok") {
+                $ready = $true
+                break
             }
         }
-        if (-not $ready) {
-            throw "The web app did not become ready at http://127.0.0.1:8000."
+        catch {
+            Start-Sleep -Seconds 1
         }
     }
-    else {
-        Write-Host "Using the web app already running on port 8000."
+    if (-not $ready) {
+        throw "The web app did not become ready at http://127.0.0.1:8000."
     }
 
     Write-Host "Refreshing the baseline from Terraform state in '$terraformDirectory'..."
