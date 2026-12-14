@@ -6,6 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.config import settings
+from app.drift import classify_severity
 
 
 def _connect(database_path: str | None = None) -> sqlite3.Connection:
@@ -264,4 +265,10 @@ def _decode_event(row: sqlite3.Row) -> dict[str, Any]:
         value = result.pop(key)
         result[key.removesuffix("_json")] = json.loads(value) if value else None
     result["billing_sensitive"] = bool(result["billing_sensitive"])
+    result["severity"] = classify_severity(
+        result["drift_state"],
+        result["actor_classification"],
+        result["resource_type"],
+        result["differences"],
+    )
     return result

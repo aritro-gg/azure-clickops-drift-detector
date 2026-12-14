@@ -1,12 +1,26 @@
 import app.main as main
 from starlette.requests import Request
 
-from app.main import _display_actor
+from app.main import _comparison_rows, _display_actor
 
 
 def test_display_actor_shows_only_email_address():
     assert _display_actor("live.com#anusreepal1@gmail.com") == "anusreepal1@gmail.com"
     assert _display_actor("operator name") == "Email unavailable"
+
+
+def test_comparison_rows_highlight_replacements_and_additions():
+    rows = _comparison_rows(
+        {"disk_size_gb": 128, "sku": "Standard_LRS"},
+        {"disk_size_gb": 256, "sku": "Standard_LRS", "zone": "1"},
+    )
+
+    changed_disk_line = next(row for row in rows if "128" in (row["expected"] or ""))
+    assert changed_disk_line["expected_change"] == "removed"
+    assert changed_disk_line["actual_change"] == "added"
+    added_key_line = next(row for row in rows if '"zone"' in (row["actual"] or ""))
+    assert added_key_line["expected"] is None
+    assert added_key_line["actual_change"] == "added"
 
 
 def test_dashboard_renders_four_event_categories(monkeypatch):
@@ -24,8 +38,8 @@ def test_dashboard_renders_four_event_categories(monkeypatch):
         "received_at": "2026-12-09T17:10:57Z",
         "drift_state": "drift",
         "differences": {},
-        "expected": {},
-        "actual": None,
+        "expected": {"setting": "old"},
+        "actual": {"setting": "new"},
         "affected_resources": [{
             "id": "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/virtualMachines/app-vm",
             "name": "app-vm",
@@ -35,7 +49,7 @@ def test_dashboard_renders_four_event_categories(monkeypatch):
         }],
         "billing_sensitive": False,
         "billing_note": None,
-        "severity": "high",
+        "severity": "moderate",
         "status": "open",
     }
     monkeypatch.setattr(main, "list_events", lambda **_: [event.copy()])
@@ -66,6 +80,16 @@ def test_dashboard_renders_four_event_categories(monkeypatch):
     assert "MANUAL (NON-IaC) CHANGES" in html and ">6</strong>" in html
     assert "person@example.com" in html
     assert "POTENTIALLY AFFECTED RESOURCES" in html
+    assert 'class="severity severity-moderate"' in html
+    assert "Expected (Baseline)" in html
+    assert "Actual (Azure)" in html
+    assert "diff-panel-expected" in html
+    assert "diff-panel-actual" in html
+    assert "diff-removed" in html
+    assert "diff-added" in html
+    assert 'class="event-details-row" id="event-details-1" hidden' in html
+    assert '<td colspan="6">' in html
+    assert "Informational" in html
     assert "app-vm" in html
     assert "Resolve" not in html
 

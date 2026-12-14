@@ -116,3 +116,32 @@ def compare_baseline(
 
 def is_billing_sensitive(differences: dict[str, Any]) -> bool:
     return bool({"disk_size_gb", "sku", "vm_size"} & differences.keys())
+
+
+def classify_severity(
+    drift_state: str,
+    actor_classification: str,
+    resource_type: str | None,
+    differences: dict[str, Any],
+) -> str:
+    if drift_state != "drift" or actor_classification == "approved_iac":
+        return "informational"
+
+    normalized_type = (resource_type or "").casefold()
+    is_data_resource = normalized_type in {
+        "azurerm_linux_virtual_machine",
+        "azurerm_windows_virtual_machine",
+        "azurerm_managed_disk",
+        "microsoft.compute/virtualmachines",
+        "microsoft.compute/disks",
+    }
+    existence_difference = differences.get("resource_exists")
+    deleted = (
+        isinstance(existence_difference, dict)
+        and existence_difference.get("actual") is False
+    )
+    if deleted and is_data_resource:
+        return "high"
+    if "disk_size_gb" in differences:
+        return "high"
+    return "moderate"

@@ -1,4 +1,6 @@
+import difflib
 import hmac
+import json
 import logging
 import re
 from contextlib import asynccontextmanager
@@ -78,6 +80,87 @@ def _display_resource_type(resource_type: str | None) -> str:
     )
 
 
+def _comparison_rows(expected: Any, actual: Any) -> list[dict[str, Any]]:
+    expected_lines = json.dumps(expected, indent=2, sort_keys=True).splitlines()
+    actual_lines = json.dumps(actual, indent=2, sort_keys=True).splitlines()
+    rows = []
+
+    def append_row(
+        expected_line: str | None,
+        actual_line: str | None,
+        expected_change: str = "",
+        actual_change: str = "",
+        expected_number: int | None = None,
+        actual_number: int | None = None,
+    ) -> None:
+        rows.append({
+            "expected": expected_line,
+            "actual": actual_line,
+            "expected_change": expected_change,
+            "actual_change": actual_change,
+            "expected_number": expected_number,
+            "actual_number": actual_number,
+        })
+
+    matcher = difflib.SequenceMatcher(
+        a=expected_lines, b=actual_lines, autojunk=False
+    )
+    expected_number = 1
+    actual_number = 1
+    for (
+        operation,
+        expected_start,
+        expected_end,
+        actual_start,
+        actual_end,
+    ) in matcher.get_opcodes():
+        removed = expected_lines[expected_start:expected_end]
+        added = actual_lines[actual_start:actual_end]
+        if operation == "equal":
+            for expected_line, actual_line in zip(removed, added):
+                append_row(
+                    expected_line,
+                    actual_line,
+                    expected_number=expected_number,
+                    actual_number=actual_number,
+                )
+                expected_number += 1
+                actual_number += 1
+        elif operation == "replace":
+            for index in range(max(len(removed), len(added))):
+                expected_line = removed[index] if index < len(removed) else None
+                actual_line = added[index] if index < len(added) else None
+                append_row(
+                    expected_line,
+                    actual_line,
+                    "removed" if expected_line is not None else "",
+                    "added" if actual_line is not None else "",
+                    expected_number if expected_line is not None else None,
+                    actual_number if actual_line is not None else None,
+                )
+                expected_number += expected_line is not None
+                actual_number += actual_line is not None
+        elif operation == "delete":
+            for expected_line in removed:
+                append_row(
+                    expected_line,
+                    None,
+                    "removed",
+                    expected_number=expected_number,
+                )
+                expected_number += 1
+        else:
+            for actual_line in added:
+                append_row(
+                    None,
+                    actual_line,
+                    actual_change="added",
+                    actual_number=actual_number,
+                )
+                actual_number += 1
+    return rows
+
+
 def _is_watcher_subscription_resource(resource_id: str) -> bool:
     segments = [segment.casefold() for segment in resource_id.strip("/").split("/") if segment]
     for index, segment in enumerate(segments):
@@ -133,6 +216,9 @@ def dashboard(request: Request) -> HTMLResponse:
             and event["actor_classification"] == "unclassified"
         ):
             event["display_drift_state"] = "Mismatch (source unconfirmed)"
+        event["comparison_rows"] = _comparison_rows(
+            event["expected"], event["actual"]
+        )
     return templates.TemplateResponse(
         request=request,
         name="dashboard.html",

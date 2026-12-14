@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Lato:wght@400;700;800&family=Roboto+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/dashboard.css">
+  <link rel="stylesheet" href="/static/dashboard.css?v=3">
 </head>
 <body>
   <aside class="sidebar">
@@ -75,9 +75,9 @@
 
       <section class="severity-legend" aria-label="Severity legend">
         <span class="legend-title">SEVERITY</span>
-        <span class="legend-item"><span class="legend-dot legend-high"></span><strong>High</strong> — confirmed drift or resource removal</span>
-        <span class="legend-item"><span class="legend-dot legend-moderate"></span><strong>Moderate</strong> — other baseline mismatch</span>
-        <span class="legend-item"><span class="legend-dot legend-low"></span><strong>Low</strong> — no drift or Terraform change</span>
+        <span class="legend-item"><span class="legend-dot legend-high"></span><strong>High</strong> — confirmed data-loss risk, such as VM/disk deletion or disk resizing</span>
+        <span class="legend-item"><span class="legend-dot legend-moderate"></span><strong>Moderate</strong> — other confirmed baseline mismatch</span>
+        <span class="legend-item"><span class="legend-dot legend-informational"></span><strong>Informational</strong> — no confirmed drift or Terraform change</span>
       </section>
 
       <div class="table-scroll">
@@ -102,22 +102,8 @@
               <td class="resource-cell">
                 <span class="resource-name">{{ event.resource_id.split('/')[-1] }}</span>
                 <span class="resource-id">{{ event.display_resource_type }}</span>
-                <details class="event-details">
+                <details class="event-details" aria-controls="event-details-{{ loop.index }}">
                   <summary>{{ event.operation or event.event_type }}</summary>
-                  <div class="detail-content">
-                    <div class="detail-line"><span>Resource ID</span><code>{{ event.resource_id }}</code></div>
-                    {% if event.actor_id %}<div class="detail-line"><span>Principal ID</span><code>{{ event.actor_id }}</code></div>{% endif %}
-                    {% if event.caller_ip %}<div class="detail-line"><span>Caller IP</span><code>{{ event.caller_ip }}</code></div>{% endif %}
-                    <div class="comparison-block comparison-actual">
-                      <strong class="comparison-label">What is in Azure (Actual)</strong>
-                      <pre><code>{{ event.actual|tojson(indent=2) }}</code></pre>
-                    </div>
-                    <div class="comparison-block comparison-expected">
-                      <strong class="comparison-label">What is expected (Baseline)</strong>
-                      <pre><code>{{ event.expected|tojson(indent=2) }}</code></pre>
-                    </div>
-                    {% if event.billing_note %}<p class="billing-note">{{ event.billing_note }}</p>{% endif %}
-                  </div>
                 </details>
               </td>
               <td>
@@ -152,6 +138,28 @@
                 {% endif %}
               </td>
             </tr>
+            <tr class="event-details-row" id="event-details-{{ loop.index }}" hidden>
+              <td colspan="6">
+                <div class="detail-content">
+                  <div class="detail-line"><span>Resource ID</span><code>{{ event.resource_id }}</code></div>
+                  {% if event.actor_id %}<div class="detail-line"><span>Principal ID</span><code>{{ event.actor_id }}</code></div>{% endif %}
+                  {% if event.caller_ip %}<div class="detail-line"><span>Caller IP</span><code>{{ event.caller_ip }}</code></div>{% endif %}
+                  <div class="comparison-block">
+                    <div class="diff-panels">
+                      <section class="diff-panel diff-panel-expected" aria-label="Expected baseline">
+                        <strong>Expected (Baseline)</strong>
+                        <pre><code>{% for row in event.comparison_rows %}<span class="diff-line{% if row.expected_change %} diff-removed{% endif %}">{{ row.expected if row.expected is not none else '' }}</span>{% endfor %}</code></pre>
+                      </section>
+                      <section class="diff-panel diff-panel-actual" aria-label="Actual Azure configuration">
+                        <strong>Actual (Azure)</strong>
+                        <pre><code>{% for row in event.comparison_rows %}<span class="diff-line{% if row.actual_change %} diff-added{% endif %}">{{ row.actual if row.actual is not none else '' }}</span>{% endfor %}</code></pre>
+                      </section>
+                    </div>
+                  </div>
+                  {% if event.billing_note %}<p class="billing-note">{{ event.billing_note }}</p>{% endif %}
+                </div>
+              </td>
+            </tr>
             {% else %}
             <tr class="empty-row"><td colspan="6"><span class="empty-mark">0</span><strong>No Azure change events recorded</strong><span>Events will appear here after the Event Grid listener receives them.</span></td></tr>
             {% endfor %}
@@ -162,6 +170,6 @@
     </section>
     <footer class="page-footer">DRIFT DETECTOR <span>·</span> AZURE INFRASTRUCTURE MONITORING</footer>
   </main>
-  <script src="/static/dashboard.js" defer></script>
+  <script src="/static/dashboard.js?v=2" defer></script>
 </body>
 </html>

@@ -1,6 +1,7 @@
 import sqlite3
 
 from azure.core.exceptions import AzureError
+import pytest
 
 from app.database import (
     get_event_stats,
@@ -14,7 +15,7 @@ from app.event_processor import process_resource_event
 from app.main import delete_alerts, receive_event_grid_events
 
 
-def test_deleting_baselined_nsg_creates_critical_out_of_band_alert(tmp_path):
+def test_deleting_baselined_nsg_is_moderate_out_of_band_drift(tmp_path):
     database_path = str(tmp_path / "driftwatch.db")
     initialize_database(database_path)
     resource_id = "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/sandbox"
@@ -53,7 +54,7 @@ def test_deleting_baselined_nsg_creates_critical_out_of_band_alert(tmp_path):
 
     assert created is True
     assert alert["drift_state"] == "drift"
-    assert alert["severity"] == "critical"
+    assert alert["severity"] == "moderate"
     assert alert["actor_classification"] == "out_of_band"
     assert alert["differences"] == {
         "resource_exists": {"expected": True, "actual": False}
@@ -138,6 +139,7 @@ def test_approved_terraform_identity_is_recorded_as_iac_not_drift(tmp_path):
 
     assert alert["drift_state"] == "approved_iac"
     assert alert["actor_classification"] == "approved_iac"
+    assert alert["severity"] == "informational"
     assert alert["expected"] == {"security_rules": [{
         "name": "allow-https",
         "priority": 220,
@@ -303,8 +305,51 @@ def test_in_sync_resource_event_is_recorded_without_confirmed_drift(tmp_path):
 
     assert alert["drift_state"] == "in_sync"
     assert alert["actor_classification"] == "out_of_band"
+    assert alert["severity"] == "informational"
     assert created is True
     assert len(list_events(database_path=database_path)) == 1
+
+
+@pytest.mark.parametrize(
+    ("resource_type", "terraform_type", "expected"),
+    [
+        ("virtualMachines/app", "azurerm_linux_virtual_machine", {"vm_size": "Standard_D2s_v5"}),
+        ("disks/data", "azurerm_managed_disk", {"disk_size_gb": 128}),
+    ],
+)
+def test_deleting_baselined_data_resource_is_high_severity(
+    tmp_path, resource_type, terraform_type, expected
+):
+    database_path = str(tmp_path / "driftwatch.db")
+    initialize_database(database_path)
+    resource_id = (
+        "/subscriptions/s/resourceGroups/r/providers/Microsoft.Compute/"
+        + resource_type
+    )
+    replace_baselines([{
+        "resource_id": resource_id,
+        "resource_type": terraform_type,
+        "source_address": f"{terraform_type}.app",
+        "expected": expected,
+    }], database_path)
+
+    event = {
+        "id": "vm-delete-event",
+        "eventType": "Microsoft.Resources.ResourceDeleteSuccess",
+        "subject": resource_id,
+        "data": {"resourceUri": resource_id, "claims": {"oid": "human-id"}},
+    }
+
+    alert, created = process_resource_event(
+        event,
+        graph=None,
+        iac_principal_ids={"terraform-id"},
+        database_path=database_path,
+    )
+
+    assert created is True
+    assert alert["drift_state"] == "drift"
+    assert alert["severity"] == "high"
 
 
 def test_event_stats_separate_confirmed_drift_iac_and_non_iac(tmp_path):
@@ -475,7 +520,7 @@ def test_nsg_security_rule_delete_compares_parent_state(monkeypatch, tmp_path):
     assert result["processed"] == 1
     alert = result["alerts"][0]
     assert alert["resource_id"] == resource_id
-    assert alert["severity"] == "high"
+    assert alert["severity"] == "moderate"
     assert "resource_exists" not in alert["differences"]
     assert alert["differences"]["security_rules"]["actual"] == []
 

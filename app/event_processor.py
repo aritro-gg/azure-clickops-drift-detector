@@ -9,7 +9,12 @@ from app.database import (
     record_event,
     upsert_baseline,
 )
-from app.drift import compare_baseline, is_billing_sensitive, normalize_live_resource
+from app.drift import (
+    classify_severity,
+    compare_baseline,
+    is_billing_sensitive,
+    normalize_live_resource,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -224,14 +229,14 @@ def process_resource_event(
                 impact_analysis_status = "checked"
     differences = differences or {}
     billing_sensitive = is_billing_sensitive(differences)
-    if drift_state != "drift":
-        severity = "low"
-    elif is_delete:
-        severity = "critical"
-    elif billing_sensitive or actor_classification == "out_of_band":
-        severity = "high"
-    else:
-        severity = "medium"
+    severity = classify_severity(
+        drift_state,
+        actor_classification,
+        (current_resource or {}).get("type")
+        or (baseline or {}).get("resource_type")
+        or _resource_type_from_id(resource_id),
+        differences,
+    )
 
     billing_note = None
     if billing_sensitive:

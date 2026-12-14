@@ -12,7 +12,18 @@ function applyFilters() {
       || (activeFilter === 'iac' && row.dataset.actorClass === 'approved_iac')
       || (activeFilter === 'non_iac' && row.dataset.actorClass === 'out_of_band');
     row.hidden = !(matchesSearch && matchesFilter);
+    const detailsRow = row.nextElementSibling;
+    const details = row.querySelector('.event-details');
+    detailsRow.hidden = row.hidden || !details.open;
   }
+}
+
+for (const details of document.querySelectorAll('.event-details')) {
+  details.addEventListener('toggle', () => {
+    const eventRow = details.closest('.event-row');
+    const detailsRow = eventRow.nextElementSibling;
+    detailsRow.hidden = eventRow.hidden || !details.open;
+  });
 }
 
 for (const time of document.querySelectorAll('.time-cell time[datetime]')) {
