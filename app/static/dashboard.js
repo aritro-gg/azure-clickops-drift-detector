@@ -1,7 +1,22 @@
 const rows = [...document.querySelectorAll('.event-row')];
 const searchInput = document.querySelector('#search');
 const filterButtons = [...document.querySelectorAll('[data-filter]')];
+const themeToggle = document.querySelector('#theme-toggle');
 let activeFilter = 'all';
+
+function setTheme(theme) {
+  const isDark = theme === 'dark';
+  document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
+  themeToggle.setAttribute('aria-pressed', String(isDark));
+  themeToggle.textContent = isDark ? 'Light mode' : 'Dark mode';
+}
+
+setTheme(localStorage.getItem('drift-theme') === 'dark' ? 'dark' : 'light');
+themeToggle.addEventListener('click', () => {
+  const theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  setTheme(theme);
+  localStorage.setItem('drift-theme', theme);
+});
 
 function applyFilters() {
   const query = searchInput.value.trim().toLowerCase();
