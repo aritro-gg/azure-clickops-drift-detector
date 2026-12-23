@@ -48,7 +48,7 @@ def test_visible_resource_scopes_use_the_signed_in_users_token(monkeypatch):
         "user_assertion": "delegated-token",
     }
     assert captured["subscriptions"] == ["sub"]
-    assert "ResourceContainers" in captured["query"]
+    assert "Resources\n| union ResourceContainers" in captured["query"]
     assert scopes == {
         "/subscriptions/sub/resourcegroups/rg1",
         "/subscriptions/sub/resourcegroups/rg1/providers/microsoft.compute/virtualmachines/vm",

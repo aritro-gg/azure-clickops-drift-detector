@@ -11,7 +11,8 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 ACCESSIBLE_SCOPE_QUERY = """
-union Resources, ResourceContainers
+Resources
+| union ResourceContainers
 | project id
 | distinct id
 """
