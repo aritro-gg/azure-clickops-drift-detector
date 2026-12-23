@@ -5,9 +5,17 @@ class Settings(BaseSettings):
     azure_subscription_ids: str = ""
     arg_result_limit: int = 1000
     database_path: str = "data/driftwatch.db"
+    entra_tenant_id: str = ""
+    entra_spa_client_id: str = ""
+    entra_api_client_id: str = ""
+    entra_api_scope: str = ""
+    entra_api_client_secret: str = ""
     iac_principal_ids: str = ""
     baseline_api_key: str = ""
     event_grid_webhook_key: str = ""
+    cosmos_endpoint: str = ""
+    cosmos_database: str = "driftwatch"
+    cosmos_container: str = "records"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

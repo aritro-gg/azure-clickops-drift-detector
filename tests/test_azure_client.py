@@ -75,8 +75,8 @@ def test_query_follows_resource_graph_pagination_tokens():
     rows = graph.query("Resources", ["subscription"])
 
     assert rows == [{"id": "first"}, {"id": "second"}]
-    assert requests[0].options["$top"] <= 1000
-    assert requests[1].options["$skipToken"] == "next-page"
+    assert requests[0].options.top <= 1000
+    assert requests[1].options.skip_token == "next-page"
 
 
 def test_nsg_impact_query_includes_subnets_interfaces_and_vms(monkeypatch):

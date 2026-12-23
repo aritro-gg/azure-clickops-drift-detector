@@ -7,16 +7,19 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import HTMLResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 
+from app.auth import AuthenticatedUser, get_current_user, require_roles
+from app.azure_authorization import get_accessible_resource_scopes
 from app.azure_client import AzureGraph
 from app.config import settings
 from app.database import (
     clear_events,
     get_baseline,
+    get_baseline_snapshot,
+    get_event,
     get_event_stats,
     initialize_database,
     list_events,
@@ -28,6 +31,7 @@ from app.event_processor import (
     normalize_event_resource_id,
     process_resource_event,
 )
+from app.resource_scope import resource_is_in_scopes
 from app.schemas import BaselineImport, EventStatusUpdate
 
 
@@ -37,9 +41,13 @@ RESOURCE_CHANGE_EVENTS = {
     "Microsoft.Resources.ResourceDeleteSuccess",
     "Microsoft.Resources.ResourceActionSuccess",
 }
-WATCHER_SYSTEM_TOPIC_NAME = "eg-azure-drift-watch-prod"
-WATCHER_EVENT_SUBSCRIPTION_NAME = "azure-drift-watch"
+WATCHER_EVENT_SUBSCRIPTIONS = {
+    ("eg-azure-drift-watch-prod", "azure-drift-watch"),
+    ("driftwatch-changes", "driftwatch-events"),
+}
 APP_DIR = Path(__file__).parent
+DEVELOPER_ACCESS = require_roles("Developer", "Admin")
+ADMIN_ACCESS = require_roles("Admin")
 EMAIL_PATTERN = re.compile(
     r"[A-Z0-9.!$%&'*+/=?^_`{|}~-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)+",
     re.IGNORECASE,
@@ -169,9 +177,9 @@ def _is_watcher_subscription_resource(resource_id: str) -> bool:
             and index + 6 == len(segments)
             and segments[index + 1] == "microsoft.eventgrid"
             and segments[index + 2] == "systemtopics"
-            and segments[index + 3] == WATCHER_SYSTEM_TOPIC_NAME.casefold()
             and segments[index + 4] == "eventsubscriptions"
-            and segments[index + 5] == WATCHER_EVENT_SUBSCRIPTION_NAME.casefold()
+            and (segments[index + 3], segments[index + 5])
+            in WATCHER_EVENT_SUBSCRIPTIONS
         ):
             return True
     return False
@@ -185,13 +193,12 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title="Azure Drift Watch", version="1.0.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
-templates = Jinja2Templates(directory=APP_DIR / "templates")
 
 
 def _authorize(expected_key: str, authorization: str | None) -> None:
-    if expected_key and not hmac.compare_digest(
-        authorization or "", f"Bearer {expected_key}"
-    ):
+    if not expected_key:
+        raise HTTPException(status_code=503, detail="Baseline pipeline key is not configured")
+    if not hmac.compare_digest(authorization or "", f"Bearer {expected_key}"):
         raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
 
@@ -200,11 +207,59 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.get("/", response_class=HTMLResponse)
-def dashboard(request: Request) -> HTMLResponse:
-    events = list_events(limit=1000, status="all")
-    stats = get_event_stats()
+@app.get("/")
+def dashboard() -> FileResponse:
+    return FileResponse(APP_DIR / "static" / "index.html")
+
+
+@app.get("/api/auth/config")
+def get_auth_config() -> dict[str, Any]:
+    configured = all(
+        (
+            settings.entra_tenant_id,
+            settings.entra_spa_client_id,
+            settings.entra_api_client_id,
+            settings.entra_api_scope,
+            settings.entra_api_client_secret,
+            settings.subscription_ids,
+        )
+    )
+    return {
+        "enabled": configured,
+        "tenant_id": settings.entra_tenant_id,
+        "spa_client_id": settings.entra_spa_client_id,
+        "api_scope": settings.entra_api_scope,
+    }
+
+
+@app.get("/api/auth/me")
+def get_authenticated_user(
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    return {
+        "object_id": user.object_id,
+        "username": user.username,
+        "name": user.name,
+        "roles": sorted(user.roles),
+    }
+
+
+@app.get("/api/dashboard")
+def get_dashboard(
+    user: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    scopes = get_accessible_resource_scopes(user)
+    events = list_events(
+        limit=1000,
+        status="all",
+        resource_scope_ids=scopes,
+    )
     for event in events:
+        event["affected_resources"] = [
+            resource
+            for resource in event["affected_resources"]
+            if resource_is_in_scopes(resource["id"], scopes)
+        ]
         event["display_actor"] = _display_actor(event["actor"])
         event["display_resource_type"] = _display_resource_type(event["resource_type"])
         event["display_drift_state"] = DRIFT_STATE_LABELS.get(
@@ -219,36 +274,61 @@ def dashboard(request: Request) -> HTMLResponse:
         event["comparison_rows"] = _comparison_rows(
             event["expected"], event["actual"]
         )
-    return templates.TemplateResponse(
-        request=request,
-        name="dashboard.html",
-        context={
-            "events": events,
-            "stats": stats,
-        },
-    )
+    return {
+        "events": events,
+        "stats": get_event_stats(resource_scope_ids=scopes),
+        "baseline": (
+            {"imported_at": snapshot["imported_at"]}
+            if (snapshot := get_baseline_snapshot())
+            else None
+        ),
+    }
 
 
 @app.get("/api/alerts")
 def get_alerts(
     limit: int = Query(default=250, ge=1, le=1000),
     status: str = Query(default="all"),
+    user: AuthenticatedUser = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
     if status not in {"all", "open", "resolved"}:
         raise HTTPException(status_code=400, detail="status must be all, open, or resolved")
-    return list_events(limit=limit, status=status)
+    scopes = get_accessible_resource_scopes(user)
+    events = list_events(
+        limit=limit,
+        status=status,
+        resource_scope_ids=scopes,
+    )
+    for event in events:
+        event["affected_resources"] = [
+            resource
+            for resource in event["affected_resources"]
+            if resource_is_in_scopes(resource["id"], scopes)
+        ]
+    return events
 
 
 @app.patch("/api/alerts/{event_id}")
-def set_alert_status(event_id: str, update: EventStatusUpdate) -> dict[str, str]:
+def set_alert_status(
+    event_id: str,
+    update: EventStatusUpdate,
+    user: AuthenticatedUser = Depends(DEVELOPER_ACCESS),
+) -> dict[str, str]:
+    event = get_event(event_id)
+    scopes = get_accessible_resource_scopes(user)
+    if event is None or not resource_is_in_scopes(event["resource_id"], scopes):
+        raise HTTPException(status_code=404, detail="Alert not found")
     if not update_event_status(event_id, update.status):
         raise HTTPException(status_code=404, detail="Alert not found")
     return {"event_id": event_id, "status": update.status}
 
 
 @app.delete("/api/alerts")
-def delete_alerts() -> dict[str, int]:
-    return {"cleared": clear_events()}
+def delete_alerts(
+    user: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, int]:
+    scopes = get_accessible_resource_scopes(user)
+    return {"cleared": clear_events(resource_scope_ids=scopes)}
 
 
 @app.put("/api/baselines")
@@ -260,8 +340,17 @@ def import_baselines(
     resources = [item.model_dump() for item in payload.resources]
     if any(not item["expected"] for item in resources):
         raise HTTPException(status_code=422, detail="Each baseline must include comparable expected values")
-    count = replace_baselines(resources)
-    logger.info("Replaced Terraform baseline snapshot with %s resources", count)
+    count = replace_baselines(
+        resources,
+        source_revision=payload.source_revision,
+        pipeline_run_id=payload.pipeline_run_id,
+    )
+    logger.info(
+        "Replaced Terraform baseline snapshot with %s resources (revision=%s, run=%s)",
+        count,
+        payload.source_revision,
+        payload.pipeline_run_id,
+    )
     return {"imported": count}
 
 
@@ -280,46 +369,50 @@ def receive_event_grid_events(
     duplicates = 0
     graph = None
 
-    for event in events:
-        event_type = event.get("eventType")
-        data = event.get("data") or {}
-        if event_type == "Microsoft.EventGrid.SubscriptionValidationEvent":
-            validation_code = data.get("validationCode")
-            if not validation_code:
-                raise HTTPException(status_code=400, detail="Missing Event Grid validation code")
-            return {"validationResponse": validation_code}
-        if event_type not in RESOURCE_CHANGE_EVENTS:
-            ignored += 1
-            continue
-        if not (data.get("resourceUri") or event.get("subject")):
-            ignored += 1
-            continue
-        resource_id = data.get("resourceUri") or event.get("subject")
-        if _is_watcher_subscription_resource(resource_id):
-            ignored += 1
-            continue
+    try:
+        for event in events:
+            event_type = event.get("eventType")
+            data = event.get("data") or {}
+            if event_type == "Microsoft.EventGrid.SubscriptionValidationEvent":
+                validation_code = data.get("validationCode")
+                if not validation_code:
+                    raise HTTPException(status_code=400, detail="Missing Event Grid validation code")
+                return {"validationResponse": validation_code}
+            if event_type not in RESOURCE_CHANGE_EVENTS:
+                ignored += 1
+                continue
+            resource_id = data.get("resourceUri") or event.get("subject")
+            if not isinstance(resource_id, str) or not resource_id:
+                ignored += 1
+                continue
+            if _is_watcher_subscription_resource(resource_id):
+                ignored += 1
+                continue
 
-        try:
-            baseline_resource_id, _ = normalize_event_resource_id(resource_id)
-            has_baseline = get_baseline(baseline_resource_id) is not None
-            approved_iac_event = is_approved_iac_event(
-                event, settings.iac_id_set
-            )
-            if graph is None and (has_baseline or approved_iac_event):
-                graph = AzureGraph()
-            alert, created = process_resource_event(
-                event,
-                graph,
-                subscription_ids=settings.subscription_ids or None,
-                iac_principal_ids=settings.iac_id_set,
-            )
-        except Exception as exc:
-            logger.exception("Unable to process Azure management event")
-            raise HTTPException(status_code=502, detail=f"Unable to process Azure event: {exc}") from exc
-        if created:
-            alerts.append(alert)
-        else:
-            duplicates += 1
+            try:
+                baseline_resource_id, _ = normalize_event_resource_id(resource_id)
+                has_baseline = get_baseline(baseline_resource_id) is not None
+                approved_iac_event = is_approved_iac_event(
+                    event, settings.iac_id_set
+                )
+                if graph is None and (has_baseline or approved_iac_event):
+                    graph = AzureGraph()
+                alert, created = process_resource_event(
+                    event,
+                    graph,
+                    subscription_ids=settings.subscription_ids or None,
+                    iac_principal_ids=settings.iac_id_set,
+                )
+            except Exception as exc:
+                logger.exception("Unable to process Azure management event")
+                raise HTTPException(status_code=502, detail=f"Unable to process Azure event: {exc}") from exc
+            if created:
+                alerts.append(alert)
+            else:
+                duplicates += 1
+    finally:
+        if graph is not None and hasattr(graph, "close"):
+            graph.close()
 
     return {
         "processed": len(alerts),

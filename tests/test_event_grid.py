@@ -12,6 +12,7 @@ from app.database import (
     replace_baselines,
 )
 from app.event_processor import process_resource_event
+from app.auth import AuthenticatedUser
 from app.main import delete_alerts, receive_event_grid_events
 
 
@@ -570,12 +571,18 @@ def test_watcher_event_subscription_write_is_ignored(monkeypatch, tmp_path):
 def test_other_event_grid_subscription_writes_are_not_suppressed():
     from app.main import _is_watcher_subscription_resource
 
+    hosted_watcher_id = (
+        "/subscriptions/s/resourceGroups/rg-driftwatch/providers/"
+        "Microsoft.EventGrid/systemTopics/driftwatch-changes/"
+        "eventSubscriptions/driftwatch-events"
+    )
     resource_id = (
         "/subscriptions/s/resourceGroups/r/providers/"
         "Microsoft.EventGrid/systemTopics/other-topic/"
         "eventSubscriptions/another-subscription"
     )
 
+    assert _is_watcher_subscription_resource(hosted_watcher_id) is True
     assert _is_watcher_subscription_resource(resource_id) is False
 
 
@@ -673,7 +680,20 @@ def test_clear_logs_removes_events_but_keeps_baselines(monkeypatch, tmp_path):
     }, database_path)
     monkeypatch.setattr("app.main.settings.database_path", database_path)
 
-    assert delete_alerts() == {"cleared": 1}
+    monkeypatch.setattr(
+        "app.main.get_accessible_resource_scopes",
+        lambda _user: {"/subscriptions/s"},
+    )
+
+    assert delete_alerts(
+        user=AuthenticatedUser(
+            "admin",
+            "admin@example.com",
+            "Admin",
+            frozenset({"admin"}),
+            "token",
+        )
+    ) == {"cleared": 1}
     assert list_events(database_path=database_path) == []
     assert get_baseline(resource_id, database_path) is not None
 

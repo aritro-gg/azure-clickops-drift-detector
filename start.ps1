@@ -24,7 +24,7 @@ function Get-DotEnvValue {
             if ($value.Length -ge 2 -and
                 (($value.StartsWith('"') -and $value.EndsWith('"')) -or
                 ($value.StartsWith("'") -and $value.EndsWith("'")))) {
-                $value = $value.Substring(1, $value.Length - 2)
+                return $value.Substring(1, $value.Length - 2)
             }
             return $value
         }
@@ -60,83 +60,16 @@ function New-LocalSecret {
     return [System.BitConverter]::ToString($bytes).Replace("-", "").ToLowerInvariant()
 }
 
-function Get-NgrokTunnelUrl {
-    try {
-        $response = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2
-        foreach ($tunnel in $response.tunnels) {
-            if ($tunnel.public_url -like "https://*" -and $tunnel.config.addr -match ":8000/?$") {
-                return ([string]$tunnel.public_url).TrimEnd("/")
-            }
-        }
-    }
-    catch {
-        return $null
-    }
-    return $null
+$eventKey = Get-DotEnvValue "EVENT_GRID_WEBHOOK_KEY"
+$baselineKey = Get-DotEnvValue "BASELINE_API_KEY"
+if (-not $eventKey) {
+    $eventKey = New-LocalSecret
+    Set-DotEnvValue "EVENT_GRID_WEBHOOK_KEY" $eventKey
 }
-
-function Get-NgrokStartupDiagnostics {
-    $lines = @()
-    foreach ($logPath in @($script:ngrokStdoutPath, $script:ngrokStderrPath)) {
-        if ($logPath -and (Test-Path -LiteralPath $logPath)) {
-            $lines += Get-Content -LiteralPath $logPath -Tail 12
-        }
-    }
-    if ($lines.Count -eq 0) {
-        return "No ngrok output was captured."
-    }
-    return ($lines -join " ").Trim()
+if (-not $baselineKey) {
+    $baselineKey = New-LocalSecret
+    Set-DotEnvValue "BASELINE_API_KEY" $baselineKey
 }
-
-if (-not $SubscriptionId) {
-    $SubscriptionId = Read-Host "Azure subscription ID"
-}
-$SubscriptionId = $SubscriptionId.Trim()
-$parsedSubscriptionId = [guid]::Empty
-if (-not [guid]::TryParse($SubscriptionId, [ref]$parsedSubscriptionId)) {
-    throw "Enter a valid Azure subscription ID."
-}
-$SubscriptionId = $parsedSubscriptionId.ToString()
-
-$ngrokCommand = Get-Command ngrok -ErrorAction SilentlyContinue
-if (-not $ngrokCommand) {
-    throw "ngrok is required. Install it, then run this launcher again."
-}
-$ngrokPath = $ngrokCommand.Source
-
-Write-Host "Sign in to your personal ngrok account at https://dashboard.ngrok.com/ and copy its authtoken."
-$secureNgrokToken = Read-Host "Personal ngrok authtoken (input is hidden)" -AsSecureString
-if ($secureNgrokToken.Length -eq 0) {
-    $secureNgrokToken.Dispose()
-    throw "An ngrok authtoken is required."
-}
-$ngrokTokenPointer = [IntPtr]::Zero
-try {
-    $ngrokTokenPointer = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureNgrokToken)
-    $ngrokToken = [System.Runtime.InteropServices.Marshal]::PtrToStringBSTR($ngrokTokenPointer).Trim()
-    if (-not $ngrokToken) {
-        throw "An ngrok authtoken is required."
-    }
-    & $ngrokPath config add-authtoken $ngrokToken *> $null
-    if ($LASTEXITCODE -ne 0) {
-        throw "ngrok could not save the supplied token. Check it and try again."
-    }
-    Write-Host "ngrok is configured using your user-level account settings."
-}
-finally {
-    if ($ngrokTokenPointer -ne [IntPtr]::Zero) {
-        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ngrokTokenPointer)
-    }
-    $ngrokToken = $null
-    $secureNgrokToken.Dispose()
-}
-
-$existingEventKey = Get-DotEnvValue "EVENT_GRID_WEBHOOK_KEY"
-$existingBaselineKey = Get-DotEnvValue "BASELINE_API_KEY"
-$eventKey = if ($existingEventKey) { $existingEventKey } else { New-LocalSecret }
-$baselineKey = if ($existingBaselineKey) { $existingBaselineKey } else { New-LocalSecret }
-Set-DotEnvValue "EVENT_GRID_WEBHOOK_KEY" $eventKey
-Set-DotEnvValue "BASELINE_API_KEY" $baselineKey
 if (-not (Get-DotEnvValue "DATABASE_PATH")) {
     Set-DotEnvValue "DATABASE_PATH" "data/driftwatch.db"
 }
@@ -146,64 +79,78 @@ if (-not (Get-DotEnvValue "DATABASE_PATH")) {
     [System.Text.UTF8Encoding]::new($false)
 )
 
-$env:AZURE_SUBSCRIPTION_IDS = $SubscriptionId
+$configuredSubscriptions = if ($SubscriptionId) {
+    $SubscriptionId
+} else {
+    Get-DotEnvValue "AZURE_SUBSCRIPTION_IDS"
+}
+if (-not $configuredSubscriptions) {
+    $configuredSubscriptions = Read-Host "Azure subscription ID"
+}
+$validatedSubscriptions = [System.Collections.Generic.List[string]]::new()
+foreach ($candidate in $configuredSubscriptions.Split(",")) {
+    $parsedSubscriptionId = [guid]::Empty
+    if (-not [guid]::TryParse($candidate.Trim(), [ref]$parsedSubscriptionId)) {
+        throw "Enter valid comma-separated Azure subscription IDs."
+    }
+    $validatedSubscriptions.Add($parsedSubscriptionId.ToString())
+}
+if ($validatedSubscriptions.Count -eq 0) {
+    throw "At least one Azure subscription ID is required."
+}
+$SubscriptionId = $validatedSubscriptions[0]
+$env:AZURE_SUBSCRIPTION_IDS = $validatedSubscriptions -join ","
 $env:EVENT_GRID_WEBHOOK_KEY = $eventKey
 $env:BASELINE_API_KEY = $baselineKey
 
 $systemPython = (Get-Command python -ErrorAction Stop).Source
-$venvPython = Join-Path $projectRoot ".venv\Scripts\python.exe"
-if (-not (Test-Path $venvPython)) {
+$python = Join-Path $projectRoot ".venv\Scripts\python.exe"
+if (-not (Test-Path $python)) {
     Write-Host "Creating the local Python environment..."
     & $systemPython -m venv (Join-Path $projectRoot ".venv")
     if ($LASTEXITCODE -ne 0) {
         throw "Could not create the Python environment."
     }
 }
-$dependencyCheckCode = "import importlib.metadata as m,sys; installed={d.metadata.get('Name','').lower().replace('_','-') for d in m.distributions()}; required={'fastapi','uvicorn','pydantic-settings','azure-identity','azure-mgmt-resourcegraph'}; sys.exit(not required.issubset(installed))"
-& $venvPython -c $dependencyCheckCode 2>$null | Out-Null
-$dependencyCheckExitCode = $LASTEXITCODE
-if ($dependencyCheckExitCode -ne 0) {
+$dependencyCheckCode = "import importlib.metadata as m,sys; installed={d.metadata.get('Name','').lower().replace('_','-') for d in m.distributions()}; required={'fastapi','uvicorn','pydantic-settings','pyjwt','cryptography','azure-identity','azure-cosmos','azure-mgmt-resourcegraph'}; sys.exit(not required.issubset(installed))"
+& $python -c $dependencyCheckCode 2>$null | Out-Null
+if ($LASTEXITCODE -ne 0) {
     Write-Host "Installing app dependencies..."
-    & $venvPython -m pip install -r (Join-Path $projectRoot "requirements.txt")
+    & $python -m pip install -r (Join-Path $projectRoot "requirements.txt")
     if ($LASTEXITCODE -ne 0) {
-        throw "Could not install the project dependencies."
+        throw "Could not install the Python dependencies."
     }
 }
-$python = $venvPython
+
+$npmCommand = Get-Command npm.cmd -ErrorAction SilentlyContinue
+if (-not $npmCommand) {
+    throw "Node.js and npm are required to build the React dashboard."
+}
+$frontendDirectory = Join-Path $projectRoot "frontend"
+$frontendInstallStamp = Join-Path $frontendDirectory "node_modules\.package-lock.json"
+$frontendLock = Join-Path $frontendDirectory "package-lock.json"
+$needsFrontendInstall = -not (Test-Path $frontendInstallStamp)
+if (-not $needsFrontendInstall) {
+    $needsFrontendInstall = (
+        (Get-Item $frontendLock).LastWriteTimeUtc -gt (Get-Item $frontendInstallStamp).LastWriteTimeUtc
+    )
+}
+if ($needsFrontendInstall) {
+    Write-Host "Installing React dashboard dependencies..."
+    & $npmCommand.Source ci --prefix $frontendDirectory
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not install the React dashboard dependencies."
+    }
+}
+Write-Host "Building the React dashboard..."
+& $npmCommand.Source run build --prefix $frontendDirectory
+if ($LASTEXITCODE -ne 0) {
+    throw "Could not build the React dashboard."
+}
 
 if (-not (Get-Command az -ErrorAction SilentlyContinue)) {
-    throw "Azure CLI is required. Install it, then run this launcher again."
+    throw "Azure CLI is required for local Azure access. Install it, then run this launcher again."
 }
-$terraformDirectory = Get-DotEnvValue "TERRAFORM_WORKING_DIRECTORY"
-if (-not $terraformDirectory) {
-    $terraformDirectory = Read-Host "Enter the local path to your Terraform working directory (saved in .env)"
-    if (-not $terraformDirectory.Trim()) {
-        throw "A local Terraform working directory is required."
-    }
-    $terraformDirectory = $terraformDirectory.Trim()
-    if ($terraformDirectory.Length -ge 2 -and
-        (($terraformDirectory.StartsWith('"') -and $terraformDirectory.EndsWith('"')) -or
-        ($terraformDirectory.StartsWith("'") -and $terraformDirectory.EndsWith("'")))) {
-        $terraformDirectory = $terraformDirectory.Substring(1, $terraformDirectory.Length - 2)
-    }
-}
-if (-not [System.IO.Path]::IsPathRooted($terraformDirectory)) {
-    $terraformDirectory = Join-Path $projectRoot $terraformDirectory
-}
-if (-not (Test-Path -LiteralPath $terraformDirectory -PathType Container)) {
-    throw "Terraform directory not found at '$terraformDirectory'."
-}
-if (-not (Get-Command terraform -ErrorAction SilentlyContinue)) {
-    throw "Terraform is required to import the baseline from '$terraformDirectory'."
-}
-$terraformDirectory = (Resolve-Path -LiteralPath $terraformDirectory).Path
-Set-DotEnvValue "TERRAFORM_WORKING_DIRECTORY" $terraformDirectory
-[System.IO.File]::WriteAllLines(
-    $envFile,
-    [string[]]$envLines.ToArray(),
-    [System.Text.UTF8Encoding]::new($false)
-)
-
 $accountOutput = & az account show --subscription $SubscriptionId --output none 2>$null
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Azure sign-in is required. Complete the browser sign-in if prompted."
@@ -218,11 +165,6 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $serverProcess = $null
-$ngrokProcess = $null
-$ngrokStdoutPath = $null
-$ngrokStderrPath = $null
-$tunnelUrl = $null
-$eventEndpoint = $null
 try {
     $existingListeners = @(
         Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue
@@ -246,20 +188,17 @@ try {
         ) {
             throw "Port 8000 is used by another process (PID $ownerId). Stop it before starting this app."
         }
-        Write-Host "Restarting the existing app server (PID $ownerId) to load current code and settings..."
+        Write-Host "Restarting the existing app server (PID $ownerId)..."
         Stop-Process -Id ([int]$ownerId) -Force
     }
     if ($ownerIds.Count -gt 0) {
-        $listenerStopped = $false
         for ($attempt = 0; $attempt -lt 30; $attempt++) {
-            $listeners = @(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue)
-            if ($listeners.Count -eq 0) {
-                $listenerStopped = $true
+            if (@(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue).Count -eq 0) {
                 break
             }
             Start-Sleep -Seconds 1
         }
-        if (-not $listenerStopped) {
+        if (@(Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue).Count -gt 0) {
             throw "The previous app server did not release port 8000."
         }
     }
@@ -290,207 +229,17 @@ try {
         throw "The web app did not become ready at http://127.0.0.1:8000."
     }
 
-    Write-Host "Refreshing the baseline from Terraform state in '$terraformDirectory'..."
-    $stateFile = Join-Path ([System.IO.Path]::GetTempPath()) "driftwatch-$([guid]::NewGuid().ToString('N')).json"
-    try {
-        Push-Location $terraformDirectory
-        try {
-            & terraform show -json | Set-Content -Path $stateFile -Encoding utf8
-            if ($LASTEXITCODE -ne 0) {
-                throw "terraform show failed in '$terraformDirectory'."
-            }
-        }
-        finally {
-            Pop-Location
-        }
-        & $python -m app.baseline_import --state-json $stateFile --endpoint "http://127.0.0.1:8000/api/baselines"
-        if ($LASTEXITCODE -ne 0) {
-            throw "Terraform baseline import failed."
-        }
-    }
-    finally {
-        if (Test-Path $stateFile) {
-            Remove-Item -LiteralPath $stateFile -Force
-        }
-    }
-
-    $tunnelUrl = Get-NgrokTunnelUrl
-    if (-not $tunnelUrl) {
-        $ngrokStdoutPath = Join-Path ([System.IO.Path]::GetTempPath()) "driftwatch-ngrok-$([guid]::NewGuid().ToString('N')).out.log"
-        $ngrokStderrPath = Join-Path ([System.IO.Path]::GetTempPath()) "driftwatch-ngrok-$([guid]::NewGuid().ToString('N')).err.log"
-        $ngrokProcess = Start-Process `
-            -FilePath $ngrokPath `
-            -ArgumentList @("http", "8000") `
-            -PassThru `
-            -WindowStyle Hidden `
-            -RedirectStandardOutput $ngrokStdoutPath `
-            -RedirectStandardError $ngrokStderrPath
-        for ($attempt = 0; $attempt -lt 30; $attempt++) {
-            if ($ngrokProcess.HasExited) {
-                $diagnostics = Get-NgrokStartupDiagnostics
-                throw "ngrok stopped during startup with exit code $($ngrokProcess.ExitCode). $diagnostics"
-            }
-            Start-Sleep -Seconds 1
-            $tunnelUrl = Get-NgrokTunnelUrl
-            if ($tunnelUrl) {
-                break
-            }
-        }
-    }
-    if (-not $tunnelUrl) {
-        $diagnostics = Get-NgrokStartupDiagnostics
-        throw "Could not find an HTTPS ngrok tunnel to port 8000. $diagnostics"
-    }
-
-    $tunnelHealthReady = $false
-    $lastTunnelHealthResponse = ""
-    for ($attempt = 0; $attempt -lt 15; $attempt++) {
-        try {
-            $tunnelHealth = Invoke-RestMethod `
-                -Uri "$tunnelUrl/health" `
-                -Headers @{ "ngrok-skip-browser-warning" = "true" } `
-                -TimeoutSec 10
-            if ($tunnelHealth.status -eq "ok") {
-                $tunnelHealthReady = $true
-                break
-            }
-            if ($tunnelHealth -is [string]) {
-                $lastTunnelHealthResponse = $tunnelHealth.Substring(0, [Math]::Min(300, $tunnelHealth.Length))
-            }
-            else {
-                $lastTunnelHealthResponse = ConvertTo-Json -InputObject $tunnelHealth -Compress
-            }
-        }
-        catch {
-            $lastTunnelHealthResponse = $_.Exception.Message
-        }
-        Start-Sleep -Seconds 1
-    }
-    if (-not $tunnelHealthReady) {
-        throw "The ngrok HTTPS endpoint did not return app health JSON. Last response: $lastTunnelHealthResponse"
-    }
-
-    $eventEndpoint = "$tunnelUrl/events/event-grid?code=$([uri]::EscapeDataString($eventKey))"
-    $sourceResourceId = "/subscriptions/$SubscriptionId"
-    $systemTopicName = "eg-azure-drift-watch-prod"
-    $systemTopicResourceGroup = "Default-EventGrid"
-
-    $topicArguments = @(
-        "eventgrid", "system-topic", "create",
-        "--name", $systemTopicName,
-        "--resource-group", $systemTopicResourceGroup,
-        "--location", "global",
-        "--source", $sourceResourceId,
-        "--topic-type", "Microsoft.Resources.Subscriptions",
-        "--subscription", $SubscriptionId,
-        "--output", "none",
-        "--only-show-errors"
-    )
-    $previousErrorActionPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = "Continue"
-        $topicOutput = & az @topicArguments 2>&1
-        $topicExitCode = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $previousErrorActionPreference
-    }
-    if ($topicExitCode -ne 0) {
-        $message = ($topicOutput | ForEach-Object { $_.ToString() }) -join "`n"
-        throw "Could not create or update the Event Grid system topic: $message"
-    }
-
-    $topicProvisioningState = & az eventgrid system-topic show `
-        --name $systemTopicName `
-        --resource-group $systemTopicResourceGroup `
-        --subscription $SubscriptionId `
-        --query provisioningState `
-        --output tsv `
-        --only-show-errors
-    if ($LASTEXITCODE -ne 0 -or $topicProvisioningState -ne "Succeeded") {
-        throw "Event Grid system topic provisioning did not succeed. State: $topicProvisioningState"
-    }
-
-    $eventGridArguments = @(
-        "eventgrid", "system-topic", "event-subscription", "create",
-        "--name", "azure-drift-watch",
-        "--resource-group", $systemTopicResourceGroup,
-        "--system-topic-name", $systemTopicName,
-        "--endpoint", $eventEndpoint,
-        "--included-event-types",
-        "Microsoft.Resources.ResourceWriteSuccess",
-        "Microsoft.Resources.ResourceDeleteSuccess",
-        "Microsoft.Resources.ResourceActionSuccess",
-        "--event-delivery-schema", "EventGridSchema",
-        "--max-delivery-attempts", "30",
-        "--event-ttl", "1440",
-        "--max-events-per-batch", "1",
-        "--preferred-batch-size-in-kilobytes", "64",
-        "--subscription", $SubscriptionId,
-        "--output", "none",
-        "--only-show-errors"
-    )
-    $previousErrorActionPreference = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = "Continue"
-        $eventGridOutput = & az @eventGridArguments 2>&1
-        $eventGridExitCode = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $previousErrorActionPreference
-    }
-    if ($eventGridExitCode -ne 0) {
-        $message = ($eventGridOutput | ForEach-Object { "$_" }) -join "`n"
-        $message = $message.Replace($eventEndpoint, "<redacted endpoint>").Replace($eventKey, "<redacted key>")
-        throw "Could not create the Event Grid subscription: $message"
-    }
-
-    try {
-        $ErrorActionPreference = "Continue"
-        $provisioningState = & az eventgrid system-topic event-subscription show `
-            --name "azure-drift-watch" `
-            --resource-group $systemTopicResourceGroup `
-            --system-topic-name $systemTopicName `
-            --subscription $SubscriptionId `
-            --query provisioningState `
-            --output tsv `
-            --only-show-errors
-        $provisioningExitCode = $LASTEXITCODE
-    }
-    finally {
-        $ErrorActionPreference = $previousErrorActionPreference
-    }
-    if ($provisioningExitCode -ne 0 -or $provisioningState -ne "Succeeded") {
-        throw "Event Grid subscription provisioning did not succeed. State: $provisioningState"
-    }
-
-    Write-Host "Event Grid subscription: $provisioningState"
     Write-Host "Dashboard: http://127.0.0.1:8000"
-    Write-Host "Tunnel: $tunnelUrl"
-    Write-Host "Press Ctrl+C to stop the processes started by this launcher."
+    Write-Host "Local mode does not receive Azure Event Grid notifications. Deploy a public HTTPS endpoint to enable them."
+    Write-Host "Press Ctrl+C to stop the app."
     Start-Process "http://127.0.0.1:8000"
-
-    while ($true) {
-        if ($serverProcess -and $serverProcess.HasExited) {
-            throw "The web app stopped."
-        }
+    while (-not $serverProcess.HasExited) {
         Start-Sleep -Seconds 2
     }
-}
-catch {
-    Write-Error $_.Exception.Message
-    exit 1
+    throw "The web app stopped."
 }
 finally {
-    if ($ngrokProcess -and -not $ngrokProcess.HasExited) {
-        Stop-Process -Id $ngrokProcess.Id -Force
-    }
     if ($serverProcess -and -not $serverProcess.HasExited) {
         Stop-Process -Id $serverProcess.Id -Force
-    }
-    foreach ($logPath in @($ngrokStdoutPath, $ngrokStderrPath)) {
-        if ($logPath -and (Test-Path -LiteralPath $logPath)) {
-            Remove-Item -LiteralPath $logPath -Force -ErrorAction SilentlyContinue
-        }
     }
 }

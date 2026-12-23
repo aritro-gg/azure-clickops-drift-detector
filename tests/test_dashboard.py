@@ -1,6 +1,5 @@
 import app.main as main
-from starlette.requests import Request
-
+from app.auth import AuthenticatedUser
 from app.main import _comparison_rows, _display_actor
 
 
@@ -23,7 +22,7 @@ def test_comparison_rows_highlight_replacements_and_additions():
     assert added_key_line["actual_change"] == "added"
 
 
-def test_dashboard_renders_four_event_categories(monkeypatch):
+def test_dashboard_api_prepares_event_display_fields(monkeypatch):
     event = {
         "event_id": "iac-event",
         "resource_id": "/subscriptions/s/resourceGroups/r/providers/Microsoft.Network/networkSecurityGroups/app",
@@ -32,7 +31,7 @@ def test_dashboard_renders_four_event_categories(monkeypatch):
         "event_type": "Microsoft.Resources.ResourceWriteSuccess",
         "actor": "person@example.com",
         "actor_id": "person-id",
-        "actor_classification": "out_of_band",
+        "actor_classification": "unclassified",
         "caller_ip": None,
         "event_time": "2026-12-09T17:10:56Z",
         "received_at": "2026-12-09T17:10:57Z",
@@ -52,53 +51,36 @@ def test_dashboard_renders_four_event_categories(monkeypatch):
         "severity": "moderate",
         "status": "open",
     }
-    monkeypatch.setattr(main, "list_events", lambda **_: [event.copy()])
-    monkeypatch.setattr(main, "get_event_stats", lambda: {
+    stats = {
         "total": 9,
         "confirmed_drift": 2,
         "iac_changes": 3,
         "non_iac_changes": 6,
-    })
-    request = Request({
-        "type": "http",
-        "http_version": "1.1",
-        "method": "GET",
-        "scheme": "http",
-        "path": "/",
-        "raw_path": b"/",
-        "query_string": b"",
-        "headers": [],
-        "client": ("test", 123),
-        "server": ("test", 80),
-    })
+    }
+    snapshot = {
+        "imported_at": "2026-12-09T17:00:00Z",
+        "source_revision": "abcdef123456",
+        "pipeline_run_id": "42",
+        "resource_count": 12,
+    }
+    scope_ids = {
+        "/subscriptions/s/resourcegroups/r",
+        "/subscriptions/s/resourcegroups/r/providers/microsoft.compute/virtualmachines/app-vm",
+    }
+    monkeypatch.setattr(main, "list_events", lambda **_: [event.copy()])
+    monkeypatch.setattr(main, "get_event_stats", lambda **_: stats)
+    monkeypatch.setattr(main, "get_baseline_snapshot", lambda: snapshot)
+    monkeypatch.setattr(main, "get_accessible_resource_scopes", lambda _: scope_ids)
 
-    html = main.dashboard(request).body.decode("utf-8")
+    result = main.get_dashboard(
+        AuthenticatedUser("oid", "person@example.com", "Person", frozenset(), "token")
+    )
+    dashboard_event = result["events"][0]
 
-    assert "ALL CHANGE EVENTS" in html and ">9</strong>" in html
-    assert "CONFIRMED DRIFT" in html and ">2</strong>" in html
-    assert "TERRAFORM (IaC) CHANGES" in html and ">3</strong>" in html
-    assert "MANUAL (NON-IaC) CHANGES" in html and ">6</strong>" in html
-    assert "person@example.com" in html
-    assert "POTENTIALLY AFFECTED RESOURCES" in html
-    assert 'class="severity severity-moderate"' in html
-    assert "Expected (Baseline)" in html
-    assert "Actual (Azure)" in html
-    assert "diff-panel-expected" in html
-    assert "diff-panel-actual" in html
-    assert "diff-removed" in html
-    assert "diff-added" in html
-    assert 'class="event-details-row" id="event-details-1" hidden' in html
-    assert '<td colspan="6">' in html
-    assert "Informational" in html
-    assert "app-vm" in html
-    assert "Resolve" not in html
-
-    event["actor_classification"] = "unclassified"
-    event["affected_resources"] = [
-        {**event["affected_resources"][0], "name": f"vm-{index}"}
-        for index in range(6)
-    ]
-    html = main.dashboard(request).body.decode("utf-8")
-    assert "Mismatch (source unconfirmed)" in html
-    assert "vm-5" in html
-    assert "More resources may be linked; showing the first 5." not in html
+    assert result["stats"] == stats
+    assert result["baseline"] == {"imported_at": snapshot["imported_at"]}
+    assert dashboard_event["display_actor"] == "person@example.com"
+    assert dashboard_event["display_resource_type"] == "Network security group"
+    assert dashboard_event["display_drift_state"] == "Mismatch (source unconfirmed)"
+    assert dashboard_event["comparison_rows"]
+    assert dashboard_event["affected_resources"][0]["name"] == "app-vm"

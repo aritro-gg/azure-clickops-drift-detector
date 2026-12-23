@@ -2,9 +2,14 @@
 .env.*
 !.env.example
 .venv/
+frontend/node_modules/
+frontend/tsconfig.tsbuildinfo
+app/static/index.html
+app/static/assets/
 __pycache__/
 .pytest_cache/
 data/
+infra/parameters.local.json
 *.db
 *.db-*
 *.sqlite

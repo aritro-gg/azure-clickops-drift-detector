@@ -2,9 +2,10 @@ import json
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from azure.core.credentials import TokenCredential
 from azure.identity import DefaultAzureCredential
 from azure.mgmt.resourcegraph import ResourceGraphClient
-from azure.mgmt.resourcegraph.models import QueryRequest
+from azure.mgmt.resourcegraph.models import QueryRequest, QueryRequestOptions
 from app.config import settings
 
 
@@ -18,9 +19,12 @@ RESOURCE_LABELS = {
 
 
 class AzureGraph:
-    def __init__(self):
-        self.credential = DefaultAzureCredential()
+    def __init__(self, credential: TokenCredential | None = None):
+        self.credential = credential or DefaultAzureCredential()
         self.client = ResourceGraphClient(self.credential)
+
+    def close(self) -> None:
+        self.client.close()
 
     def query(self, kusto_query: str, subscription_ids: list[str] | None = None) -> list[dict]:
         subs = subscription_ids or settings.subscription_ids
@@ -30,9 +34,10 @@ class AzureGraph:
         skip_token = None
         seen_skip_tokens = set()
         while True:
-            options = {"$top": min(max(settings.arg_result_limit, 1), 1000)}
-            if skip_token:
-                options["$skipToken"] = skip_token
+            options = QueryRequestOptions(
+                top=min(max(settings.arg_result_limit, 1), 1000),
+                skip_token=skip_token,
+            )
             request = QueryRequest(
                 subscriptions=subs,
                 query=kusto_query,
