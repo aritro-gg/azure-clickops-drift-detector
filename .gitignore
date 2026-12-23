@@ -9,7 +9,6 @@ app/static/assets/
 __pycache__/
 .pytest_cache/
 data/
-infra/parameters.local.json
 *.db
 *.db-*
 *.sqlite

@@ -78,48 +78,26 @@ Use registrations in one Entra tenant:
 
 The backend validates the access-token signature using the tenant's signing keys and checks its issuer, audience, expiry, delegated API scope, and SPA client ID. The API then queries Azure Resource Graph using the signed-in user's delegated identity. Users need Azure Resource Graph read access and ordinary Azure read access to the resources they should see. The app roles govern write/clear operations; Azure RBAC governs which resources are visible.
 
-## Host on Azure Container Apps
+## Hosting and container publishing
 
-The prepared deployment uses Azure Container Apps Consumption, a public HTTPS ingress, and Cosmos DB for persistent events/baselines. It uses a system-assigned managed identity for Cosmos DB. No Azure resources are created until you run the deployment commands. The app container is published to GitHub Container Registry by `.github/workflows/publish-container.yml`; set the resulting package to **public** so Container Apps can pull it without registry credentials.
+Your Azure cloud infrastructure is managed separately with **Terraform** using a dedicated service principal (SPN). This repository contains only the Drift Detector application and its container build workflow (no Bicep templates).
 
-1. Push the workflow to the repository's `main` branch or run it with GitHub Actions **workflow_dispatch**. In the repository's Packages page, change the published GHCR package visibility to public. Confirm the image exists at `ghcr.io/aritro-gg/azure-clickops-drift-detector:latest` (substitute your GitHub owner/repository if different).
-2. Create a resource group in the chosen region. Check the region supports Container Apps and Cosmos DB:
+The hosted app runs on **Azure Container Apps (Consumption, scale-to-zero)** with **Azure Cosmos DB Free Tier (400 RU/s shared)** and system-assigned managed identity:
 
-   ```powershell
-   az group create --name rg-driftwatch --location westus3 --subscription 7a9c0610-c101-4862-8e7a-1124bfe88ba6
-   ```
+- **Live dashboard:** `https://driftwatch.graystone-293c65d4.centralindia.azurecontainerapps.io`
+- **Container image:** built and pushed automatically to GitHub Container Registry (`ghcr.io/aritro-gg/azure-clickops-drift-detector`) by `.github/workflows/publish-container.yml` on pushes to `main` or `v*` tags.
+- **Event Grid:** the subscription's system topic `eg-azure-drift-watch-prod` (`Default-EventGrid`) delivers `ResourceWriteSuccess`, `ResourceDeleteSuccess`, and `ResourceActionSuccess` events to `POST /events/event-grid?code=<EVENT_GRID_WEBHOOK_KEY>` (replacing ngrok).
 
-3. Copy `infra/parameters.example.json` to `infra/parameters.local.json`, then fill in the tenant/client IDs, unique Cosmos account name, image URL, region, subscription, and three strong secrets. Keep the local file out of Git. Deploy:
+To roll out a new image version after pushing to `main`:
 
-   ```powershell
-   az deployment group create `
-     --resource-group rg-driftwatch `
-     --template-file infra/main.bicep `
-     --parameters @infra/parameters.local.json
-   ```
+```powershell
+az containerapp update `
+  --name driftwatch `
+  --resource-group rg-driftwatch `
+  --image "ghcr.io/aritro-gg/azure-clickops-drift-detector:<commit-sha>"
+```
 
-   The template enables Cosmos DB free tier with shared 400 RU/s and creates a single-replica, scale-to-zero Container App. The free Cosmos offer is lifetime-limited to one eligible account in a subscription; deployment can fail or incur charges if this subscription already used it. Do not select Cosmos serverless.
-4. Copy the `appUrl` deployment output into the SPA registration's HTTPS redirect URI. In the API app registration, also ensure the `access_as_user` scope, Azure Service Management `user_impersonation`, and tenant admin consent are configured as above. Users/guests must belong to this single tenant.
-5. Give the Container App managed identity `Reader` at the monitored subscription so it can process event details. This identity is used for event processing only; dashboard visibility is still evaluated with each user's delegated token:
-
-   ```powershell
-   $identity = az containerapp show --name driftwatch --resource-group rg-driftwatch --query identity.principalId --output tsv
-   az role assignment create --assignee-object-id $identity --assignee-principal-type ServicePrincipal --role Reader --scope /subscriptions/7a9c0610-c101-4862-8e7a-1124bfe88ba6
-   ```
-
-6. Create an Event Grid system topic and subscription that target the app's HTTPS endpoint. Use the `EVENT_GRID_WEBHOOK_KEY` value from your local parameters file as the webhook query code:
-
-   ```powershell
-   $subscriptionId = "7a9c0610-c101-4862-8e7a-1124bfe88ba6"
-   $appUrl = "<appUrl deployment output>"
-   $eventKey = "<EVENT_GRID_WEBHOOK_KEY from local parameters>"
-   az eventgrid system-topic create --name driftwatch-changes --resource-group rg-driftwatch --location westus3 --source "/subscriptions/$subscriptionId" --topic-type Microsoft.Resources.Subscriptions --subscription $subscriptionId
-   az eventgrid system-topic event-subscription create --name driftwatch-events --resource-group rg-driftwatch --system-topic-name driftwatch-changes --endpoint "$appUrl/events/event-grid?code=$eventKey" --included-event-types Microsoft.Resources.ResourceWriteSuccess Microsoft.Resources.ResourceDeleteSuccess Microsoft.Resources.ResourceActionSuccess --event-delivery-schema EventGridSchema --max-delivery-attempts 30 --event-ttl 1440 --subscription $subscriptionId
-   ```
-
-   Protect the Event Grid key as a secret and rotate it in both Container Apps and Event Grid if it is exposed.
-
-Container Apps Consumption has a monthly free grant, not guaranteed zero cost. Cosmos free tier is eligibility-limited; Log Analytics ingestion, network egress, storage, other resources, and usage above free grants can bill. Check current Azure pricing and your subscription's free-tier eligibility before deploying, and set budgets/alerts. The Bicep template is a starting point for this small single-instance app, not an SLA-grade multi-region deployment.
+Container Apps Consumption has a monthly free grant, not guaranteed zero cost, and Cosmos DB free tier is limited to one eligible account per subscription. Keep budgets and alerts configured on the subscription.
 
 ## Publish a baseline from CI/CD
 

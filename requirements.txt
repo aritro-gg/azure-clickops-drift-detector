@@ -7,4 +7,3 @@ azure-identity>=1.17,<2
 azure-cosmos>=4.8,<5
 azure-mgmt-resourcegraph>=8.0,<9
 pytest>=8,<9
- 

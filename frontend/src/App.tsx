@@ -57,9 +57,6 @@ interface DashboardResponse {
   };
   baseline: {
     imported_at: string;
-    source_revision?: string | null;
-    pipeline_run_id?: string | null;
-    resource_count?: number;
   } | null;
 }
 
@@ -397,8 +394,6 @@ function App({ apiScope }: Props): JSX.Element {
             <span>MONITORED RESOURCES</span><strong>Network security groups · virtual machines · managed disks</strong>
             <span className="footer-separator" /><span>BASELINE SYNC</span>
             <strong>{baseline ? formatTime(baseline.imported_at, baseline.imported_at) : 'Awaiting CI/CD pipeline import'}</strong>
-            {baseline?.source_revision && <strong title="Terraform source revision">{baseline.source_revision.slice(0, 12)}</strong>}
-            {baseline?.pipeline_run_id && <strong title="CI/CD pipeline run">Run {baseline.pipeline_run_id}</strong>}
             <span className="footer-separator" /><span>AUTO-REFRESH</span><strong>30 seconds</strong>
           </footer>
         </section>
