@@ -70,6 +70,7 @@ resource "azurerm_container_app" "app" {
   resource_group_name          = azurerm_resource_group.app.name
   container_app_environment_id = azurerm_container_app_environment.app.id
   revision_mode                = "Single"
+  workload_profile_name        = "Consumption"
   tags                         = var.tags
 
   identity {
@@ -220,7 +221,7 @@ resource "azurerm_eventgrid_system_topic" "app" {
   name                   = var.event_grid_system_topic_name
   resource_group_name    = azurerm_resource_group.app.name
   location               = "global"
-  source_arm_resource_id = local.subscription_scope
+  source_resource_id     = local.subscription_scope
   topic_type             = "Microsoft.Resources.Subscriptions"
   tags                   = var.tags
 }
