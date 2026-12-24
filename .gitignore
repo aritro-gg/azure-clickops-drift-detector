@@ -3,6 +3,9 @@
 .env.*
 !.env.example
 
+# Editor
+.vscode/
+
 # Python
 .venv/
 __pycache__/
