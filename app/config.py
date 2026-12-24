@@ -18,6 +18,9 @@ class Settings(BaseSettings):
     cosmos_container: str = "records"
     license_key: str = ""
     license_public_key: str = ""
+    tfstate_storage_account: str = ""
+    tfstate_container: str = "tfstate"
+    tfstate_blob_name: str = "terraform.tfstate"
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

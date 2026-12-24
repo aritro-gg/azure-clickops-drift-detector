@@ -1,0 +1,78 @@
+# Copy this file into your SEPARATE Terraform infrastructure repository as:
+#   .github/workflows/terraform.yml
+#
+# Required GitHub repository secrets:
+#   AZURE_CLIENT_ID        -> 11b5751e-fe33-43ad-a2f0-6f752008b062  (terraform-drift-detector SPN)
+#   AZURE_TENANT_ID        -> 3d15224d-fdb5-4f62-8290-2eb754b556fb
+#   AZURE_SUBSCRIPTION_ID  -> 7a9c0610-c101-4862-8e7a-1124bfe88ba6
+#   DRIFTWATCH_BASELINE_API_KEY -> same value as BASELINE_API_KEY on the Container App
+#
+# One-time setup:
+#   Add a Federated Credential (GitHub Actions OIDC) on app `terraform-drift-detector`
+#   pointing to your Terraform repo (no stored client secret needed!).
+
+name: Azure Terraform CI/CD
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ARM_USE_OIDC: true
+  ARM_USE_AZUREAD: true
+  ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+  ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+  ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  TF_WORKING_DIR: .
+  DRIFTWATCH_URL: https://driftwatch.graystone-293c65d4.centralindia.azurecontainerapps.io
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.TF_WORKING_DIR }}
+
+    steps:
+      - name: Check out Terraform repo
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init (remote Azure state)
+        run: terraform init -input=false
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      - name: Terraform Plan
+        if: github.event_name == 'pull_request'
+        run: terraform plan -input=false -no-color
+
+      - name: Terraform Apply
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: terraform apply -auto-approve -input=false
+
+      - name: Sync Drift Detector baseline from remote state
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        env:
+          BASELINE_API_KEY: ${{ secrets.DRIFTWATCH_BASELINE_API_KEY }}
+        run: |
+          curl --fail --silent --show-error -X POST \
+            -H "Authorization: Bearer ${BASELINE_API_KEY}" \
+            -H "X-Pipeline-Run-Id: ${GITHUB_RUN_ID}" \
+            "${DRIFTWATCH_URL}/api/baselines/sync"

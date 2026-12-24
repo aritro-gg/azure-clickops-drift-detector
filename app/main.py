@@ -49,6 +49,7 @@ from app.notifications import (
     send_webhook,
     validate_webhook_url,
 )
+from app.remote_state import extract_remote_baselines, remote_state_configured
 from app.resource_scope import resource_is_in_scopes
 from app.schemas import (
     BaselineImport,
@@ -347,6 +348,7 @@ def get_dashboard(
     return {
         "events": events,
         "stats": get_event_stats(resource_scope_ids=scopes),
+        "remote_state_configured": remote_state_configured(),
         "baseline": (
             {"imported_at": snapshot["imported_at"]}
             if (snapshot := get_baseline_snapshot())
@@ -582,6 +584,76 @@ def get_audit_trail(
 ) -> dict[str, Any]:
     require_valid_license()
     return {"entries": list_audit_logs(limit=limit)}
+
+
+@app.post("/api/baselines/sync")
+def sync_remote_baselines(
+    authorization: str | None = Header(default=None),
+    pipeline_run_id: str | None = Header(default=None, alias="X-Pipeline-Run-Id"),
+) -> dict[str, Any]:
+    require_valid_license()
+    actor_id = "pipeline"
+    actor_name = "CI/CD Pipeline"
+    actor_email = ""
+    if (
+        settings.baseline_api_key
+        and hmac.compare_digest(
+            authorization or "", f"Bearer {settings.baseline_api_key}"
+        )
+    ):
+        pass
+    else:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(
+                status_code=401, detail="Invalid or missing bearer token"
+            )
+        from fastapi.security import HTTPAuthorizationCredentials
+
+        user = get_current_user(
+            HTTPAuthorizationCredentials(
+                scheme="Bearer",
+                credentials=authorization[len("Bearer "):],
+            )
+        )
+        if "admin" not in user.roles:
+            raise HTTPException(
+                status_code=403, detail="Insufficient application role"
+            )
+        actor_id = user.object_id
+        actor_name = user.name
+        actor_email = user.username
+
+    if not remote_state_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Remote Terraform state is not configured. Set TFSTATE_STORAGE_ACCOUNT, TFSTATE_CONTAINER, and TFSTATE_BLOB_NAME.",
+        )
+
+    try:
+        resources, revision = extract_remote_baselines()
+    except (RuntimeError, ValueError) as exc:
+        logger.exception("Failed to read remote Terraform state")
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if not resources:
+        raise HTTPException(
+            status_code=422,
+            detail="No supported Azure NSG, VM, or managed-disk resources found in remote state.",
+        )
+
+    count = replace_baselines(
+        resources,
+        source_revision=revision,
+        pipeline_run_id=pipeline_run_id if isinstance(pipeline_run_id, str) else None,
+    )
+    record_audit_log(
+        action="baseline_synced",
+        actor_id=actor_id,
+        actor_name=actor_name,
+        actor_email=actor_email,
+        details=f"Synced {count} resource(s) from remote tfstate ({revision or 'latest'})",
+    )
+    return {"imported": count, "source_revision": revision}
 
 
 @app.put("/api/baselines")

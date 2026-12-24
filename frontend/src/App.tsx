@@ -55,6 +55,7 @@ interface DashboardResponse {
     iac_changes: number;
     non_iac_changes: number;
   };
+  remote_state_configured?: boolean;
   baseline: {
     imported_at: string;
   } | null;
@@ -385,6 +386,23 @@ function App({ apiScope }: Props): JSX.Element {
     if (account) await instance.logoutRedirect({ account });
   };
 
+  const syncRemoteState = async (): Promise<void> => {
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const result = await fetchJson<{ imported: number; source_revision: string | null }>(
+        '/api/baselines/sync',
+        { method: 'POST' },
+      );
+      setNotice(`Synced ${result.imported} resource(s) from remote Terraform state${result.source_revision ? ` (${result.source_revision})` : ''}.`);
+      await refresh();
+    } catch (syncError) {
+      setError(syncError instanceof Error ? syncError.message : 'Could not sync remote Terraform state.');
+      setBusy(false);
+    }
+  };
+
   const clearActivity = async (): Promise<void> => {
     if (!window.confirm('Clear all recorded activity? This cannot be undone. Baselines will not change.')) return;
     setBusy(true);
@@ -450,6 +468,7 @@ function App({ apiScope }: Props): JSX.Element {
           <h1>Sign in to your workspace</h1>
           <p className="subheading">Use your organization’s Microsoft Entra ID account to view infrastructure activity.</p>
           {error && <div className="error-banner" role="alert">{error}</div>}
+        {notice && <div className="success-banner" role="status">{notice}</div>}
           <button className="refresh-button sign-in-button" type="button" onClick={() => void signIn()}>Sign in with Microsoft</button>
         </section>
       </main>
@@ -497,6 +516,9 @@ function App({ apiScope }: Props): JSX.Element {
             <button className="theme-button" type="button" aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
               {theme === 'dark' ? 'Light mode' : 'Dark mode'}
             </button>
+            {canClear && activeTab === 'dashboard' && dashboard?.remote_state_configured && (
+              <button className="refresh-button" type="button" disabled={busy} onClick={() => void syncRemoteState()}>Sync remote state</button>
+            )}
             {canClear && activeTab === 'dashboard' && <button className="clear-button" type="button" disabled={busy} onClick={() => void clearActivity()}>Clear activity</button>}
             <button
               className="refresh-button"
@@ -521,6 +543,7 @@ function App({ apiScope }: Props): JSX.Element {
             </section>
 
             {error && <div className="error-banner" role="alert">{error}</div>}
+        {notice && <div className="success-banner" role="status">{notice}</div>}
             {notice && <div className="success-banner" role="status">{notice}</div>}
 
             <div className="settings-grid">
@@ -665,6 +688,7 @@ function App({ apiScope }: Props): JSX.Element {
         </section>
 
         {error && <div className="error-banner" role="alert">{error}</div>}
+        {notice && <div className="success-banner" role="status">{notice}</div>}
 
         <section className="metrics" aria-label="Event summary">
           <Metric label="ALL CHANGE EVENTS" value={stats.total} kind="total" />
