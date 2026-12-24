@@ -303,6 +303,38 @@ td { min-height: 60px; padding: 11px 12px; border-top: 1px solid #edf0ed; vertic
 .sign-in-button { min-height: 38px; margin-top: 15px; }
 .auth-error { max-width: 560px; margin: 15vh auto; padding: 24px; font-family: var(--sans); }
 .auth-error p { color: var(--muted); line-height: 1.5; }
+.nav-button { width: 100%; border: 0; background: transparent; text-align: left; }
+.settings-grid { display: grid; gap: 22px; }
+.settings-card { border-top: 3px solid var(--accent); background: var(--paper); padding: 20px 22px 22px; }
+.settings-card h2 { margin: 0; font-size: 16px; font-weight: 800; letter-spacing: -0.02em; }
+.settings-desc { margin: 5px 0 16px; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.settings-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; margin-bottom: 16px; }
+.settings-field { display: grid; gap: 5px; flex: 1 1 190px; min-width: 150px; }
+.settings-field label { color: #748079; font-family: var(--mono); font-size: 9px; text-transform: uppercase; }
+.settings-field input, .settings-field select { height: 34px; padding: 0 10px; border: 1px solid var(--line); border-radius: 3px; color: var(--ink); background: var(--paper); font-size: 11px; font-family: var(--sans); }
+.settings-field input:focus, .settings-field select:focus { outline: 0; border-color: var(--accent); }
+.settings-table { width: 100%; min-width: 640px; table-layout: auto; border-collapse: collapse; text-align: left; }
+.settings-table th { height: 32px; padding: 0 10px; color: #7c8780; background: #fafbf9; font-weight: 400; }
+.settings-table td { min-height: 0; padding: 10px; border-top: 1px solid #edf0ed; vertical-align: middle; font-size: 11px; }
+.settings-table code { font-family: var(--mono); font-size: 10px; overflow-wrap: anywhere; }
+.settings-actions { display: flex; gap: 6px; white-space: nowrap; }
+.settings-badge { display: inline-block; padding: 2px 6px; border-radius: 2px; font-family: var(--mono); font-size: 9px; text-transform: uppercase; background: #eef1ee; color: #54625a; }
+.settings-badge-env { background: var(--green-soft); color: #176f50; }
+.settings-badge-db { background: var(--accent-soft); color: #a53b05; }
+.settings-badge-invalid { background: var(--red-soft); color: var(--red); }
+.success-banner { margin: 0 0 16px; padding: 10px 12px; border: 1px solid #b8e2cd; border-radius: 3px; color: #176f50; background: var(--green-soft); font-size: 11px; }
+.license-row { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; font-size: 11px; color: var(--muted); }
+.license-row strong { color: var(--ink); }
+:root[data-theme="dark"] .settings-card { border: 1px solid var(--line); border-top: 3px solid var(--accent); box-shadow: 0 18px 50px rgba(0, 0, 0, .2); backdrop-filter: blur(18px); }
+:root[data-theme="dark"] .settings-field input, :root[data-theme="dark"] .settings-field select { border-color: var(--line); color: var(--ink); background: rgba(7, 13, 23, .62); }
+:root[data-theme="dark"] .settings-field label { color: #9eacbd; }
+:root[data-theme="dark"] .settings-table th { background: rgba(255, 255, 255, .035); color: #9eacbd; }
+:root[data-theme="dark"] .settings-table td { border-color: var(--line); }
+:root[data-theme="dark"] .settings-badge { background: rgba(255, 255, 255, .08); color: #c3ceda; }
+:root[data-theme="dark"] .settings-badge-env { background: var(--green-soft); color: #83e0b7; }
+:root[data-theme="dark"] .settings-badge-db { background: var(--accent-soft); color: var(--accent); }
+:root[data-theme="dark"] .settings-badge-invalid { background: var(--red-soft); color: #ffaaa3; }
+:root[data-theme="dark"] .success-banner { border-color: rgba(75, 201, 154, .35); color: #83e0b7; }
 :root[data-theme="dark"] .resolve-button { border-color: var(--line); color: var(--ink); background: rgba(255, 255, 255, .06); }
 :root[data-theme="dark"] .resolve-button:hover { border-color: var(--accent); color: var(--accent); }
 :root[data-theme="dark"] .event-status { color: #c3ceda; background: rgba(255, 255, 255, .08); }

@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     cosmos_endpoint: str = ""
     cosmos_database: str = "driftwatch"
     cosmos_container: str = "records"
+    license_key: str = ""
+    license_public_key: str = ""
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @property

@@ -16,13 +16,23 @@ from app.azure_authorization import get_accessible_resource_scopes
 from app.azure_client import AzureGraph
 from app.config import settings
 from app.database import (
+    add_iac_principal,
+    add_webhook,
     clear_events,
     get_baseline,
     get_baseline_snapshot,
+    get_effective_iac_principal_ids,
     get_event,
     get_event_stats,
+    get_webhook,
     initialize_database,
+    list_audit_logs,
     list_events,
+    list_iac_principals,
+    list_webhooks,
+    record_audit_log,
+    remove_iac_principal,
+    remove_webhook,
     replace_baselines,
     update_event_status,
 )
@@ -31,8 +41,21 @@ from app.event_processor import (
     normalize_event_resource_id,
     process_resource_event,
 )
+from app.licensing import evaluate_license, require_valid_license
+from app.notifications import (
+    dispatch_drift_notifications,
+    format_notification_payload,
+    mask_webhook_url,
+    send_webhook,
+    validate_webhook_url,
+)
 from app.resource_scope import resource_is_in_scopes
-from app.schemas import BaselineImport, EventStatusUpdate
+from app.schemas import (
+    BaselineImport,
+    EventStatusUpdate,
+    IacPrincipalCreate,
+    WebhookCreate,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -202,6 +225,44 @@ def _authorize(expected_key: str, authorization: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
 
+def _authorize_event_grid(
+    code: str | None,
+    x_eventgrid_key: str | None,
+    authorization: str | None,
+) -> None:
+    if not settings.event_grid_webhook_key:
+        return
+    candidates: list[str] = []
+    if isinstance(x_eventgrid_key, str) and x_eventgrid_key:
+        candidates.append(x_eventgrid_key)
+    if isinstance(authorization, str) and authorization.startswith("Bearer "):
+        candidates.append(authorization[len("Bearer "):])
+    if isinstance(code, str) and code:
+        candidates.append(code)
+    if not any(
+        hmac.compare_digest(candidate, settings.event_grid_webhook_key)
+        for candidate in candidates
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Event Grid endpoint key")
+
+
+def _public_webhook(webhook: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "webhook_id": webhook["webhook_id"],
+        "name": webhook["name"],
+        "url_preview": mask_webhook_url(webhook["url"]),
+        "channel_type": webhook["channel_type"],
+        "min_severity": webhook["min_severity"],
+        "enabled": webhook["enabled"],
+        "created_by": webhook.get("created_by"),
+        "created_at": webhook["created_at"],
+    }
+
+
+def _actor_label(user: AuthenticatedUser) -> str:
+    return user.username or user.name or user.object_id
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -241,13 +302,22 @@ def get_authenticated_user(
         "username": user.username,
         "name": user.name,
         "roles": sorted(user.roles),
+        "license": evaluate_license().to_dict(),
     }
+
+
+@app.get("/api/license")
+def get_license_status(
+    _: AuthenticatedUser = Depends(get_current_user),
+) -> dict[str, Any]:
+    return evaluate_license().to_dict()
 
 
 @app.get("/api/dashboard")
 def get_dashboard(
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> dict[str, Any]:
+    require_valid_license()
     scopes = get_accessible_resource_scopes(user)
     events = list_events(
         limit=1000,
@@ -291,6 +361,7 @@ def get_alerts(
     status: str = Query(default="all"),
     user: AuthenticatedUser = Depends(get_current_user),
 ) -> list[dict[str, Any]]:
+    require_valid_license()
     if status not in {"all", "open", "resolved"}:
         raise HTTPException(status_code=400, detail="status must be all, open, or resolved")
     scopes = get_accessible_resource_scopes(user)
@@ -314,12 +385,21 @@ def set_alert_status(
     update: EventStatusUpdate,
     user: AuthenticatedUser = Depends(DEVELOPER_ACCESS),
 ) -> dict[str, str]:
+    require_valid_license()
     event = get_event(event_id)
     scopes = get_accessible_resource_scopes(user)
     if event is None or not resource_is_in_scopes(event["resource_id"], scopes):
         raise HTTPException(status_code=404, detail="Alert not found")
     if not update_event_status(event_id, update.status):
         raise HTTPException(status_code=404, detail="Alert not found")
+    record_audit_log(
+        action="alert_resolved" if update.status == "resolved" else "alert_reopened",
+        actor_id=user.object_id,
+        actor_name=user.name,
+        actor_email=user.username,
+        event_id=event_id,
+        details=f"Status set to {update.status} for {event['resource_id']}",
+    )
     return {"event_id": event_id, "status": update.status}
 
 
@@ -327,8 +407,181 @@ def set_alert_status(
 def delete_alerts(
     user: AuthenticatedUser = Depends(ADMIN_ACCESS),
 ) -> dict[str, int]:
+    require_valid_license()
     scopes = get_accessible_resource_scopes(user)
-    return {"cleared": clear_events(resource_scope_ids=scopes)}
+    cleared = clear_events(resource_scope_ids=scopes)
+    record_audit_log(
+        action="alerts_cleared",
+        actor_id=user.object_id,
+        actor_name=user.name,
+        actor_email=user.username,
+        details=f"Cleared {cleared} event(s) within user scope",
+    )
+    return {"cleared": cleared}
+
+
+@app.get("/api/settings/iac-principals")
+def get_iac_principals(
+    _: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, Any]:
+    require_valid_license()
+    env_entries = [
+        {
+            "principal_id": pid,
+            "display_name": "Configured via environment (IAC_PRINCIPAL_IDS)",
+            "source": "env",
+            "added_by": "deployment",
+            "created_at": None,
+        }
+        for pid in sorted(settings.iac_id_set)
+    ]
+    db_entries = [
+        {**entry, "source": "database"}
+        for entry in list_iac_principals()
+    ]
+    return {"principals": env_entries + db_entries}
+
+
+@app.post("/api/settings/iac-principals", status_code=201)
+def create_iac_principal(
+    payload: IacPrincipalCreate,
+    user: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, Any]:
+    require_valid_license()
+    normalized = payload.principal_id.strip().casefold()
+    if normalized in settings.iac_id_set:
+        raise HTTPException(
+            status_code=409,
+            detail="Principal ID is already configured in IAC_PRINCIPAL_IDS",
+        )
+    entry, created = add_iac_principal(
+        normalized,
+        payload.display_name,
+        _actor_label(user),
+    )
+    if not created:
+        raise HTTPException(
+            status_code=409,
+            detail="Principal ID is already whitelisted",
+        )
+    record_audit_log(
+        action="iac_principal_added",
+        actor_id=user.object_id,
+        actor_name=user.name,
+        actor_email=user.username,
+        details=f"Whitelisted Terraform SPN {entry['display_name']} ({entry['principal_id']})",
+    )
+    return {**entry, "source": "database"}
+
+
+@app.delete("/api/settings/iac-principals/{principal_id}")
+def delete_iac_principal(
+    principal_id: str,
+    user: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, str]:
+    require_valid_license()
+    normalized = principal_id.strip().casefold()
+    if not remove_iac_principal(normalized):
+        raise HTTPException(status_code=404, detail="Whitelisted principal not found")
+    record_audit_log(
+        action="iac_principal_removed",
+        actor_id=user.object_id,
+        actor_name=user.name,
+        actor_email=user.username,
+        details=f"Removed Terraform SPN {normalized}",
+    )
+    return {"removed": normalized}
+
+
+@app.get("/api/settings/webhooks")
+def get_webhooks(
+    _: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, Any]:
+    require_valid_license()
+    return {"webhooks": [_public_webhook(item) for item in list_webhooks()]}
+
+
+@app.post("/api/settings/webhooks", status_code=201)
+def create_webhook(
+    payload: WebhookCreate,
+    user: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, Any]:
+    require_valid_license()
+    try:
+        validated_url = validate_webhook_url(payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    webhook = add_webhook(
+        payload.name,
+        validated_url,
+        payload.channel_type,
+        payload.min_severity,
+        _actor_label(user),
+    )
+    record_audit_log(
+        action="webhook_added",
+        actor_id=user.object_id,
+        actor_name=user.name,
+        actor_email=user.username,
+        details=f"Added {webhook['channel_type']} webhook '{webhook['name']}'",
+    )
+    return _public_webhook(webhook)
+
+
+@app.delete("/api/settings/webhooks/{webhook_id}")
+def delete_webhook(
+    webhook_id: str,
+    user: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, str]:
+    require_valid_license()
+    if not remove_webhook(webhook_id):
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    record_audit_log(
+        action="webhook_removed",
+        actor_id=user.object_id,
+        actor_name=user.name,
+        actor_email=user.username,
+        details=f"Removed webhook {webhook_id}",
+    )
+    return {"removed": webhook_id}
+
+
+@app.post("/api/settings/webhooks/{webhook_id}/test")
+def test_webhook(
+    webhook_id: str,
+    user: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, Any]:
+    require_valid_license()
+    webhook = get_webhook(webhook_id)
+    if webhook is None:
+        raise HTTPException(status_code=404, detail="Webhook not found")
+    sample_alert = {
+        "event_id": "test-notification",
+        "resource_id": "/subscriptions/example/resourceGroups/demo/providers/Microsoft.Network/networkSecurityGroups/test-nsg",
+        "severity": "moderate",
+        "drift_state": "drift",
+        "actor": _actor_label(user),
+        "actor_classification": "out_of_band",
+        "operation": "Test drift notification",
+        "differences": {"security_rules": {"expected": [], "actual": ["test-rule"]}},
+    }
+    payload = format_notification_payload(sample_alert, webhook["channel_type"])
+    ok, detail = send_webhook(webhook["url"], payload)
+    if not ok:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Webhook test failed: {detail}",
+        )
+    return {"ok": True, "status": detail}
+
+
+@app.get("/api/audit")
+def get_audit_trail(
+    limit: int = Query(default=100, ge=1, le=500),
+    _: AuthenticatedUser = Depends(ADMIN_ACCESS),
+) -> dict[str, Any]:
+    require_valid_license()
+    return {"entries": list_audit_logs(limit=limit)}
 
 
 @app.put("/api/baselines")
@@ -358,16 +611,17 @@ def import_baselines(
 def receive_event_grid_events(
     events: list[dict[str, Any]],
     code: str | None = None,
+    x_eventgrid_key: str | None = Header(default=None, alias="X-EventGrid-Key"),
+    authorization: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    if settings.event_grid_webhook_key and not hmac.compare_digest(
-        code or "", settings.event_grid_webhook_key
-    ):
-        raise HTTPException(status_code=401, detail="Invalid Event Grid endpoint key")
+    _authorize_event_grid(code, x_eventgrid_key, authorization)
 
     alerts = []
     ignored = 0
     duplicates = 0
     graph = None
+    effective_iac_ids: set[str] | None = None
+    configured_webhooks: list[dict[str, Any]] | None = None
 
     try:
         for event in events:
@@ -389,11 +643,14 @@ def receive_event_grid_events(
                 ignored += 1
                 continue
 
+            if effective_iac_ids is None:
+                effective_iac_ids = get_effective_iac_principal_ids(settings.iac_id_set)
+
             try:
                 baseline_resource_id, _ = normalize_event_resource_id(resource_id)
                 has_baseline = get_baseline(baseline_resource_id) is not None
                 approved_iac_event = is_approved_iac_event(
-                    event, settings.iac_id_set
+                    event, effective_iac_ids
                 )
                 if graph is None and (has_baseline or approved_iac_event):
                     graph = AzureGraph()
@@ -401,13 +658,20 @@ def receive_event_grid_events(
                     event,
                     graph,
                     subscription_ids=settings.subscription_ids or None,
-                    iac_principal_ids=settings.iac_id_set,
+                    iac_principal_ids=effective_iac_ids,
                 )
             except Exception as exc:
                 logger.exception("Unable to process Azure management event")
                 raise HTTPException(status_code=502, detail=f"Unable to process Azure event: {exc}") from exc
             if created:
                 alerts.append(alert)
+                if (
+                    alert.get("drift_state") == "drift"
+                    and alert.get("actor_classification") == "out_of_band"
+                ):
+                    if configured_webhooks is None:
+                        configured_webhooks = list_webhooks()
+                    dispatch_drift_notifications(alert, configured_webhooks)
             else:
                 duplicates += 1
     finally:

@@ -60,11 +60,53 @@ interface DashboardResponse {
   } | null;
 }
 
+interface LicenseInfo {
+  valid: boolean;
+  enforced: boolean;
+  mode: string;
+  customer: string | null;
+  plan: string | null;
+  tenant_id: string | null;
+  expires_at: string | null;
+  reason: string | null;
+}
+
+interface IacPrincipal {
+  principal_id: string;
+  display_name: string;
+  source: 'env' | 'database';
+  added_by: string | null;
+  created_at: string | null;
+}
+
+interface NotificationWebhook {
+  webhook_id: string;
+  name: string;
+  url_preview: string;
+  channel_type: 'generic' | 'slack' | 'teams';
+  min_severity: 'informational' | 'moderate' | 'high';
+  enabled: boolean;
+  created_by: string | null;
+  created_at: string;
+}
+
+interface AuditEntry {
+  audit_id: string;
+  action: string;
+  event_id: string | null;
+  actor_id: string | null;
+  actor_name: string | null;
+  actor_email: string | null;
+  details: string | null;
+  created_at: string;
+}
+
 interface AuthenticatedUser {
   object_id: string;
   username: string;
   name: string;
   roles: string[];
+  license?: LicenseInfo;
 }
 
 interface Props {
@@ -123,6 +165,17 @@ function App({ apiScope }: Props): JSX.Element {
   const [search, setSearch] = useState('');
   const [openEvents, setOpenEvents] = useState<Set<string>>(new Set());
   const [theme, setTheme] = useState(() => localStorage.getItem('drift-theme') || 'light');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'settings'>('dashboard');
+  const [notice, setNotice] = useState('');
+  const [iacPrincipals, setIacPrincipals] = useState<IacPrincipal[]>([]);
+  const [webhooks, setWebhooks] = useState<NotificationWebhook[]>([]);
+  const [auditEntries, setAuditEntries] = useState<AuditEntry[]>([]);
+  const [newSpnId, setNewSpnId] = useState('');
+  const [newSpnName, setNewSpnName] = useState('');
+  const [newHookName, setNewHookName] = useState('');
+  const [newHookUrl, setNewHookUrl] = useState('');
+  const [newHookChannel, setNewHookChannel] = useState<'teams' | 'slack' | 'generic'>('teams');
+  const [newHookSeverity, setNewHookSeverity] = useState<'informational' | 'moderate' | 'high'>('moderate');
 
   const apiRequest = useCallback(async (url: string, init?: RequestInit): Promise<Response> => {
     const account = instance.getActiveAccount();
@@ -180,6 +233,21 @@ function App({ apiScope }: Props): JSX.Element {
     }
   }, [fetchJson]);
 
+  const loadSettings = useCallback(async (): Promise<void> => {
+    try {
+      const [spnRes, hookRes, auditRes] = await Promise.all([
+        fetchJson<{ principals: IacPrincipal[] }>('/api/settings/iac-principals'),
+        fetchJson<{ webhooks: NotificationWebhook[] }>('/api/settings/webhooks'),
+        fetchJson<{ entries: AuditEntry[] }>('/api/audit'),
+      ]);
+      setIacPrincipals(spnRes.principals);
+      setWebhooks(hookRes.webhooks);
+      setAuditEntries(auditRes.entries);
+    } catch (settingsError) {
+      setError(settingsError instanceof Error ? settingsError.message : 'Could not load settings.');
+    }
+  }, [fetchJson]);
+
   useEffect(() => {
     document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light';
     localStorage.setItem('drift-theme', theme);
@@ -194,6 +262,112 @@ function App({ apiScope }: Props): JSX.Element {
     const timer = window.setInterval(() => void refresh(), 30000);
     return () => window.clearInterval(timer);
   }, [instance, refresh]);
+
+  useEffect(() => {
+    if (activeTab === 'settings' && user && hasRole(user, 'admin')) {
+      void loadSettings();
+    }
+  }, [activeTab, loadSettings, user]);
+
+  const addSpn = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      await fetchJson('/api/settings/iac-principals', {
+        method: 'POST',
+        body: JSON.stringify({ principal_id: newSpnId.trim(), display_name: newSpnName.trim() }),
+      });
+      setNewSpnId('');
+      setNewSpnName('');
+      setNotice('Terraform SPN added to whitelist.');
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not add SPN.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeSpn = async (principalId: string): Promise<void> => {
+    if (!window.confirm(`Remove ${principalId} from the Terraform SPN whitelist?`)) return;
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      await fetchJson(`/api/settings/iac-principals/${encodeURIComponent(principalId)}`, {
+        method: 'DELETE',
+      });
+      setNotice('Terraform SPN removed from whitelist.');
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove SPN.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addWebhookConfig = async (event: React.FormEvent): Promise<void> => {
+    event.preventDefault();
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      await fetchJson('/api/settings/webhooks', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newHookName.trim(),
+          url: newHookUrl.trim(),
+          channel_type: newHookChannel,
+          min_severity: newHookSeverity,
+        }),
+      });
+      setNewHookName('');
+      setNewHookUrl('');
+      setNotice('Drift notification webhook saved.');
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not add webhook.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeWebhookConfig = async (webhookId: string): Promise<void> => {
+    if (!window.confirm('Delete this notification webhook?')) return;
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      await fetchJson(`/api/settings/webhooks/${encodeURIComponent(webhookId)}`, {
+        method: 'DELETE',
+      });
+      setNotice('Notification webhook deleted.');
+      await loadSettings();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete webhook.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const testWebhookConfig = async (webhookId: string): Promise<void> => {
+    setError('');
+    setNotice('');
+    setBusy(true);
+    try {
+      const result = await fetchJson<{ ok: boolean; status: string }>(
+        `/api/settings/webhooks/${encodeURIComponent(webhookId)}/test`,
+        { method: 'POST' },
+      );
+      setNotice(`Test notification sent (${result.status}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Webhook test failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const signIn = async (): Promise<void> => {
     setError('');
@@ -292,9 +466,22 @@ function App({ apiScope }: Props): JSX.Element {
           <span className="brand-mark">D</span><span>Drift Detector<span className="brand-period">.</span></span>
         </a>
         <div className="sidebar-label">AZURE WORKSPACE</div>
-        <a className="nav-item active" href="/">
+        <button
+          className={`nav-item nav-button${activeTab === 'dashboard' ? ' active' : ''}`}
+          type="button"
+          onClick={() => { setActiveTab('dashboard'); setNotice(''); }}
+        >
           <span className="nav-indicator" />Drift monitoring
-        </a>
+        </button>
+        {canClear && (
+          <button
+            className={`nav-item nav-button${activeTab === 'settings' ? ' active' : ''}`}
+            type="button"
+            onClick={() => { setActiveTab('settings'); setNotice(''); }}
+          >
+            <span className="nav-indicator" />Settings &amp; audit
+          </button>
+        )}
         <div className="sidebar-foot">
           <span className="live-dot" /><span>Event listener</span><strong>Online</strong>
         </div>
@@ -302,7 +489,7 @@ function App({ apiScope }: Props): JSX.Element {
 
       <main className="main-content">
         <header className="topbar">
-          <div className="breadcrumb">CLOUD GOVERNANCE / AZURE</div>
+          <div className="breadcrumb">CLOUD GOVERNANCE / AZURE{activeTab === 'settings' ? ' / SETTINGS' : ''}</div>
           <div className="topbar-actions">
             <span className="user-role" title={user?.username}>
               {user?.name || user?.username || 'Signed in'} · {user?.roles.length ? user.roles.join(', ') : 'Azure RBAC'}
@@ -310,12 +497,164 @@ function App({ apiScope }: Props): JSX.Element {
             <button className="theme-button" type="button" aria-pressed={theme === 'dark'} onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
               {theme === 'dark' ? 'Light mode' : 'Dark mode'}
             </button>
-            {canClear && <button className="clear-button" type="button" disabled={busy} onClick={() => void clearActivity()}>Clear activity</button>}
-            <button className="refresh-button" type="button" disabled={busy} onClick={() => void refresh(true)}>{busy ? 'Refreshing…' : 'Refresh feed'}</button>
+            {canClear && activeTab === 'dashboard' && <button className="clear-button" type="button" disabled={busy} onClick={() => void clearActivity()}>Clear activity</button>}
+            <button
+              className="refresh-button"
+              type="button"
+              disabled={busy}
+              onClick={() => void (activeTab === 'settings' ? loadSettings() : refresh(true))}
+            >
+              {busy ? 'Refreshing…' : activeTab === 'settings' ? 'Refresh settings' : 'Refresh feed'}
+            </button>
             <button className="theme-button" type="button" onClick={() => void signOut()}>Sign out</button>
           </div>
         </header>
 
+        {activeTab === 'settings' && canClear ? (
+          <>
+            <section className="page-heading">
+              <div>
+                <p className="eyebrow">ENTERPRISE ADMINISTRATION</p>
+                <h1>Settings &amp; audit</h1>
+                <p className="subheading">Manage whitelisted Terraform SPNs, drift notification webhooks, license status, and admin audit logs.</p>
+              </div>
+            </section>
+
+            {error && <div className="error-banner" role="alert">{error}</div>}
+            {notice && <div className="success-banner" role="status">{notice}</div>}
+
+            <div className="settings-grid">
+              <section className="settings-card">
+                <h2>License</h2>
+                <p className="settings-desc">Offline signed JWT validation. No external phone-home requests are made.</p>
+                <div className="license-row">
+                  <span className={`settings-badge${user?.license?.valid === false ? ' settings-badge-invalid' : ' settings-badge-env'}`}>
+                    {user?.license?.mode || 'community'}
+                  </span>
+                  <span>Plan: <strong>{user?.license?.plan || 'Community'}</strong></span>
+                  {user?.license?.customer && <span>Customer: <strong>{user.license.customer}</strong></span>}
+                  {user?.license?.expires_at && <span>Expires: <strong>{formatTime(user.license.expires_at, user.license.expires_at)}</strong></span>}
+                  {user?.license?.reason && <span>{user.license.reason}</span>}
+                </div>
+              </section>
+
+              <section className="settings-card">
+                <h2>Whitelisted Terraform SPNs</h2>
+                <p className="settings-desc">Changes made by these object IDs or client IDs are recorded as approved IaC and refresh the baseline. All other changes are compared for drift.</p>
+                <form className="settings-form" onSubmit={(e) => void addSpn(e)}>
+                  <div className="settings-field">
+                    <label htmlFor="spn-id">Principal Object ID / Client ID</label>
+                    <input id="spn-id" required placeholder="e.g. 11b5751e-fe33-43ad-a2f0-6f752008b062" value={newSpnId} onChange={(e) => setNewSpnId(e.target.value)} />
+                  </div>
+                  <div className="settings-field">
+                    <label htmlFor="spn-name">Friendly name</label>
+                    <input id="spn-name" required placeholder="e.g. prod-terraform-spn" value={newSpnName} onChange={(e) => setNewSpnName(e.target.value)} />
+                  </div>
+                  <button className="refresh-button" type="submit" disabled={busy}>Add SPN</button>
+                </form>
+                <div className="table-scroll">
+                  <table className="settings-table">
+                    <thead><tr><th>NAME</th><th>PRINCIPAL ID</th><th>SOURCE</th><th>ADDED BY</th><th>ACTION</th></tr></thead>
+                    <tbody>
+                      {iacPrincipals.length === 0 ? (
+                        <tr><td colSpan={5}>No Terraform SPNs whitelisted yet.</td></tr>
+                      ) : iacPrincipals.map((spn) => (
+                        <tr key={`${spn.source}-${spn.principal_id}`}>
+                          <td><strong>{spn.display_name}</strong></td>
+                          <td><code>{spn.principal_id}</code></td>
+                          <td><span className={`settings-badge ${spn.source === 'env' ? 'settings-badge-env' : 'settings-badge-db'}`}>{spn.source}</span></td>
+                          <td>{spn.added_by || '—'}</td>
+                          <td>
+                            {spn.source === 'database' ? (
+                              <button className="clear-button" type="button" disabled={busy} onClick={() => void removeSpn(spn.principal_id)}>Remove</button>
+                            ) : <span className="impact-empty">Read-only (env)</span>}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section className="settings-card">
+                <h2>Drift Alert Webhooks</h2>
+                <p className="settings-desc">Send real-time notifications to Microsoft Teams, Slack, or any HTTPS webhook whenever confirmed out-of-band drift is detected.</p>
+                <form className="settings-form" onSubmit={(e) => void addWebhookConfig(e)}>
+                  <div className="settings-field">
+                    <label htmlFor="hook-name">Name</label>
+                    <input id="hook-name" required placeholder="e.g. Platform Teams Channel" value={newHookName} onChange={(e) => setNewHookName(e.target.value)} />
+                  </div>
+                  <div className="settings-field">
+                    <label htmlFor="hook-url">HTTPS Webhook URL</label>
+                    <input id="hook-url" type="url" required placeholder="https://hooks.slack.com/services/..." value={newHookUrl} onChange={(e) => setNewHookUrl(e.target.value)} />
+                  </div>
+                  <div className="settings-field">
+                    <label htmlFor="hook-channel">Channel</label>
+                    <select id="hook-channel" value={newHookChannel} onChange={(e) => setNewHookChannel(e.target.value as 'teams' | 'slack' | 'generic')}>
+                      <option value="teams">Microsoft Teams</option>
+                      <option value="slack">Slack</option>
+                      <option value="generic">Generic JSON</option>
+                    </select>
+                  </div>
+                  <div className="settings-field">
+                    <label htmlFor="hook-severity">Min severity</label>
+                    <select id="hook-severity" value={newHookSeverity} onChange={(e) => setNewHookSeverity(e.target.value as 'informational' | 'moderate' | 'high')}>
+                      <option value="informational">Informational</option>
+                      <option value="moderate">Moderate</option>
+                      <option value="high">High</option>
+                    </select>
+                  </div>
+                  <button className="refresh-button" type="submit" disabled={busy}>Add webhook</button>
+                </form>
+                <div className="table-scroll">
+                  <table className="settings-table">
+                    <thead><tr><th>NAME</th><th>DESTINATION</th><th>CHANNEL</th><th>MIN SEVERITY</th><th>ACTIONS</th></tr></thead>
+                    <tbody>
+                      {webhooks.length === 0 ? (
+                        <tr><td colSpan={5}>No notification webhooks configured yet.</td></tr>
+                      ) : webhooks.map((hook) => (
+                        <tr key={hook.webhook_id}>
+                          <td><strong>{hook.name}</strong></td>
+                          <td><code>{hook.url_preview}</code></td>
+                          <td><span className="settings-badge">{hook.channel_type}</span></td>
+                          <td>{hook.min_severity}</td>
+                          <td className="settings-actions">
+                            <button className="refresh-button" type="button" disabled={busy} onClick={() => void testWebhookConfig(hook.webhook_id)}>Send test</button>
+                            <button className="clear-button" type="button" disabled={busy} onClick={() => void removeWebhookConfig(hook.webhook_id)}>Remove</button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section className="settings-card">
+                <h2>Admin Audit Trail</h2>
+                <p className="settings-desc">Immutable log of alert status changes, cleared activity, SPN whitelist updates, and webhook changes.</p>
+                <div className="table-scroll">
+                  <table className="settings-table">
+                    <thead><tr><th>TIME (IST)</th><th>ACTION</th><th>ACTOR</th><th>DETAILS</th></tr></thead>
+                    <tbody>
+                      {auditEntries.length === 0 ? (
+                        <tr><td colSpan={4}>No audit entries recorded yet.</td></tr>
+                      ) : auditEntries.map((entry) => (
+                        <tr key={entry.audit_id}>
+                          <td>{formatTime(entry.created_at, entry.created_at)}</td>
+                          <td><span className="settings-badge">{entry.action}</span></td>
+                          <td>{entry.actor_name || entry.actor_email || entry.actor_id || 'Unknown'}</td>
+                          <td>{entry.details || entry.event_id || '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
+            <footer className="page-footer">DRIFT DETECTOR <span>·</span> ENTERPRISE ADMINISTRATION</footer>
+          </>
+        ) : (
+          <>
         <section className="page-heading">
           <div>
             <p className="eyebrow">AZURE INFRASTRUCTURE MONITORING</p>
@@ -398,6 +737,8 @@ function App({ apiScope }: Props): JSX.Element {
           </footer>
         </section>
         <footer className="page-footer">DRIFT DETECTOR <span>·</span> AZURE INFRASTRUCTURE MONITORING</footer>
+          </>
+        )}
       </main>
     </>
   );

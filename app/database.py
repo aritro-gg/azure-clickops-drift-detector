@@ -71,8 +71,35 @@ def initialize_database(database_path: str | None = None) -> None:
                 severity TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'open'
             );
+            CREATE TABLE IF NOT EXISTS iac_principals (
+                principal_id TEXT PRIMARY KEY COLLATE NOCASE,
+                display_name TEXT NOT NULL,
+                added_by TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS notification_webhooks (
+                webhook_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                channel_type TEXT NOT NULL DEFAULT 'generic',
+                min_severity TEXT NOT NULL DEFAULT 'moderate',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_by TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                audit_id TEXT PRIMARY KEY,
+                action TEXT NOT NULL,
+                event_id TEXT,
+                actor_id TEXT,
+                actor_name TEXT,
+                actor_email TEXT,
+                details TEXT,
+                created_at TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS events_received_at_idx ON events(received_at);
             CREATE INDEX IF NOT EXISTS events_status_idx ON events(status);
+            CREATE INDEX IF NOT EXISTS audit_logs_created_at_idx ON audit_logs(created_at);
             """
         )
         event_columns = {
@@ -400,6 +427,194 @@ def clear_events(
             return len(event_ids)
         cursor = connection.execute("DELETE FROM events")
     return cursor.rowcount
+
+
+def list_iac_principals(database_path: str | None = None) -> list[dict[str, Any]]:
+    if store := _cosmos_store(database_path):
+        return store.list_iac_principals()
+    with _connect(database_path) as connection:
+        rows = connection.execute(
+            "SELECT principal_id, display_name, added_by, created_at "
+            "FROM iac_principals ORDER BY created_at DESC"
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_iac_principal(
+    principal_id: str,
+    display_name: str,
+    added_by: str,
+    database_path: str | None = None,
+) -> tuple[dict[str, Any], bool]:
+    if store := _cosmos_store(database_path):
+        return store.add_iac_principal(principal_id, display_name, added_by)
+    normalized = principal_id.strip().casefold()
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect(database_path) as connection:
+        connection.execute(
+            """INSERT OR IGNORE INTO iac_principals
+               (principal_id, display_name, added_by, created_at)
+               VALUES (?, ?, ?, ?)""",
+            (normalized, display_name.strip(), added_by, now),
+        )
+        created = connection.total_changes > 0
+        row = connection.execute(
+            "SELECT principal_id, display_name, added_by, created_at "
+            "FROM iac_principals WHERE principal_id = ? COLLATE NOCASE",
+            (normalized,),
+        ).fetchone()
+    return dict(row), created
+
+
+def remove_iac_principal(
+    principal_id: str, database_path: str | None = None
+) -> bool:
+    if store := _cosmos_store(database_path):
+        return store.remove_iac_principal(principal_id)
+    with _connect(database_path) as connection:
+        cursor = connection.execute(
+            "DELETE FROM iac_principals WHERE principal_id = ? COLLATE NOCASE",
+            (principal_id.strip().casefold(),),
+        )
+    return cursor.rowcount > 0
+
+
+def get_effective_iac_principal_ids(
+    env_ids: set[str] | None = None, database_path: str | None = None
+) -> set[str]:
+    merged = {item.strip().casefold() for item in (env_ids or set()) if item.strip()}
+    for entry in list_iac_principals(database_path):
+        pid = str(entry.get("principal_id") or "").strip().casefold()
+        if pid:
+            merged.add(pid)
+    return merged
+
+
+def list_webhooks(database_path: str | None = None) -> list[dict[str, Any]]:
+    if store := _cosmos_store(database_path):
+        return store.list_webhooks()
+    with _connect(database_path) as connection:
+        rows = connection.execute(
+            "SELECT webhook_id, name, url, channel_type, min_severity, enabled, "
+            "created_by, created_at FROM notification_webhooks "
+            "ORDER BY created_at DESC"
+        ).fetchall()
+    return [{**dict(row), "enabled": bool(row["enabled"])} for row in rows]
+
+
+def get_webhook(
+    webhook_id: str, database_path: str | None = None
+) -> dict[str, Any] | None:
+    if store := _cosmos_store(database_path):
+        return store.get_webhook(webhook_id)
+    with _connect(database_path) as connection:
+        row = connection.execute(
+            "SELECT webhook_id, name, url, channel_type, min_severity, enabled, "
+            "created_by, created_at FROM notification_webhooks WHERE webhook_id = ?",
+            (webhook_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {**dict(row), "enabled": bool(row["enabled"])}
+
+
+def add_webhook(
+    name: str,
+    url: str,
+    channel_type: str,
+    min_severity: str,
+    created_by: str,
+    database_path: str | None = None,
+) -> dict[str, Any]:
+    if store := _cosmos_store(database_path):
+        return store.add_webhook(name, url, channel_type, min_severity, created_by)
+    webhook_id = str(uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect(database_path) as connection:
+        connection.execute(
+            """INSERT INTO notification_webhooks
+               (webhook_id, name, url, channel_type, min_severity, enabled, created_by, created_at)
+               VALUES (?, ?, ?, ?, ?, 1, ?, ?)""",
+            (webhook_id, name.strip(), url, channel_type, min_severity, created_by, now),
+        )
+    return {
+        "webhook_id": webhook_id,
+        "name": name.strip(),
+        "url": url,
+        "channel_type": channel_type,
+        "min_severity": min_severity,
+        "enabled": True,
+        "created_by": created_by,
+        "created_at": now,
+    }
+
+
+def remove_webhook(
+    webhook_id: str, database_path: str | None = None
+) -> bool:
+    if store := _cosmos_store(database_path):
+        return store.remove_webhook(webhook_id)
+    with _connect(database_path) as connection:
+        cursor = connection.execute(
+            "DELETE FROM notification_webhooks WHERE webhook_id = ?",
+            (webhook_id,),
+        )
+    return cursor.rowcount > 0
+
+
+def record_audit_log(
+    action: str,
+    actor_id: str,
+    actor_name: str,
+    actor_email: str,
+    *,
+    event_id: str | None = None,
+    details: str | None = None,
+    database_path: str | None = None,
+) -> dict[str, Any]:
+    if store := _cosmos_store(database_path):
+        return store.record_audit_log(
+            action,
+            actor_id,
+            actor_name,
+            actor_email,
+            event_id=event_id,
+            details=details,
+        )
+    audit_id = str(uuid4())
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect(database_path) as connection:
+        connection.execute(
+            """INSERT INTO audit_logs
+               (audit_id, action, event_id, actor_id, actor_name, actor_email, details, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (audit_id, action, event_id, actor_id, actor_name, actor_email, details, now),
+        )
+    return {
+        "audit_id": audit_id,
+        "action": action,
+        "event_id": event_id,
+        "actor_id": actor_id,
+        "actor_name": actor_name,
+        "actor_email": actor_email,
+        "details": details,
+        "created_at": now,
+    }
+
+
+def list_audit_logs(
+    limit: int = 100, database_path: str | None = None
+) -> list[dict[str, Any]]:
+    limit = min(max(limit, 1), 500)
+    if store := _cosmos_store(database_path):
+        return store.list_audit_logs(limit)
+    with _connect(database_path) as connection:
+        rows = connection.execute(
+            "SELECT audit_id, action, event_id, actor_id, actor_name, actor_email, "
+            "details, created_at FROM audit_logs ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def _decode_event(row: sqlite3.Row) -> dict[str, Any]:

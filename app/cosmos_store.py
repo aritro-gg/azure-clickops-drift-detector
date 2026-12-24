@@ -14,6 +14,8 @@ from app.resource_scope import resource_is_in_scopes
 
 BASELINE_PARTITION = "baselines"
 EVENT_PARTITION = "events"
+SETTINGS_PARTITION = "settings"
+AUDIT_PARTITION = "audit"
 
 
 @lru_cache(maxsize=1)
@@ -340,6 +342,179 @@ class CosmosStore:
             self._delete(document)
         return len(selected)
 
+    def list_iac_principals(self) -> list[dict[str, Any]]:
+        documents = self._query(
+            "SELECT * FROM c WHERE c.partition_key = @partition_key "
+            "AND c.doc_type = @doc_type ORDER BY c.created_at DESC",
+            [
+                {"name": "@partition_key", "value": SETTINGS_PARTITION},
+                {"name": "@doc_type", "value": "iac_principal"},
+            ],
+        )
+        return [
+            {
+                "principal_id": doc["principal_id"],
+                "display_name": doc["display_name"],
+                "added_by": doc.get("added_by"),
+                "created_at": doc["created_at"],
+            }
+            for doc in documents
+        ]
+
+    def add_iac_principal(
+        self, principal_id: str, display_name: str, added_by: str
+    ) -> tuple[dict[str, Any], bool]:
+        normalized = principal_id.strip().casefold()
+        now = datetime.now(timezone.utc).isoformat()
+        document = {
+            "id": self._iac_principal_id(normalized),
+            "partition_key": SETTINGS_PARTITION,
+            "doc_type": "iac_principal",
+            "principal_id": normalized,
+            "display_name": display_name.strip(),
+            "added_by": added_by,
+            "created_at": now,
+        }
+        created = True
+        try:
+            self.container.create_item(body=document)
+        except CosmosResourceExistsError:
+            created = False
+            document = self._read(document["id"], SETTINGS_PARTITION) or document
+        return (
+            {
+                "principal_id": document["principal_id"],
+                "display_name": document["display_name"],
+                "added_by": document.get("added_by"),
+                "created_at": document["created_at"],
+            },
+            created,
+        )
+
+    def remove_iac_principal(self, principal_id: str) -> bool:
+        normalized = principal_id.strip().casefold()
+        document = self._read(self._iac_principal_id(normalized), SETTINGS_PARTITION)
+        if document is None or document.get("doc_type") != "iac_principal":
+            return False
+        self._delete(document)
+        return True
+
+    def list_webhooks(self) -> list[dict[str, Any]]:
+        documents = self._query(
+            "SELECT * FROM c WHERE c.partition_key = @partition_key "
+            "AND c.doc_type = @doc_type ORDER BY c.created_at DESC",
+            [
+                {"name": "@partition_key", "value": SETTINGS_PARTITION},
+                {"name": "@doc_type", "value": "notification_webhook"},
+            ],
+        )
+        return [self._decode_webhook(doc) for doc in documents]
+
+    def get_webhook(self, webhook_id: str) -> dict[str, Any] | None:
+        document = self._read(self._webhook_id(webhook_id), SETTINGS_PARTITION)
+        if document is None or document.get("doc_type") != "notification_webhook":
+            return None
+        return self._decode_webhook(document)
+
+    def add_webhook(
+        self,
+        name: str,
+        url: str,
+        channel_type: str,
+        min_severity: str,
+        created_by: str,
+    ) -> dict[str, Any]:
+        webhook_id = str(uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        document = {
+            "id": self._webhook_id(webhook_id),
+            "partition_key": SETTINGS_PARTITION,
+            "doc_type": "notification_webhook",
+            "webhook_id": webhook_id,
+            "name": name.strip(),
+            "url": url,
+            "channel_type": channel_type,
+            "min_severity": min_severity,
+            "enabled": True,
+            "created_by": created_by,
+            "created_at": now,
+        }
+        self.container.create_item(body=document)
+        return self._decode_webhook(document)
+
+    def remove_webhook(self, webhook_id: str) -> bool:
+        document = self._read(self._webhook_id(webhook_id), SETTINGS_PARTITION)
+        if document is None or document.get("doc_type") != "notification_webhook":
+            return False
+        self._delete(document)
+        return True
+
+    def record_audit_log(
+        self,
+        action: str,
+        actor_id: str,
+        actor_name: str,
+        actor_email: str,
+        *,
+        event_id: str | None = None,
+        details: str | None = None,
+    ) -> dict[str, Any]:
+        audit_id = str(uuid4())
+        now = datetime.now(timezone.utc).isoformat()
+        document = {
+            "id": f"audit-{audit_id}",
+            "partition_key": AUDIT_PARTITION,
+            "doc_type": "audit_log",
+            "audit_id": audit_id,
+            "action": action,
+            "event_id": event_id,
+            "actor_id": actor_id,
+            "actor_name": actor_name,
+            "actor_email": actor_email,
+            "details": details,
+            "created_at": now,
+        }
+        self.container.create_item(body=document)
+        return {
+            key: document[key]
+            for key in (
+                "audit_id",
+                "action",
+                "event_id",
+                "actor_id",
+                "actor_name",
+                "actor_email",
+                "details",
+                "created_at",
+            )
+        }
+
+    def list_audit_logs(self, limit: int = 100) -> list[dict[str, Any]]:
+        documents = self._query(
+            "SELECT * FROM c WHERE c.partition_key = @partition_key "
+            "AND c.doc_type = @doc_type ORDER BY c.created_at DESC",
+            [
+                {"name": "@partition_key", "value": AUDIT_PARTITION},
+                {"name": "@doc_type", "value": "audit_log"},
+            ],
+        )
+        return [
+            {
+                key: doc.get(key)
+                for key in (
+                    "audit_id",
+                    "action",
+                    "event_id",
+                    "actor_id",
+                    "actor_name",
+                    "actor_email",
+                    "details",
+                    "created_at",
+                )
+            }
+            for doc in documents[:limit]
+        ]
+
     def _active_baselines(self, generation: str) -> list[dict[str, Any]]:
         return self._query(
             "SELECT * FROM c WHERE c.partition_key = @partition_key "
@@ -383,6 +558,28 @@ class CosmosStore:
     @staticmethod
     def _event_id(event_id: str) -> str:
         return "event-" + hashlib.sha256(event_id.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _iac_principal_id(principal_id: str) -> str:
+        digest = hashlib.sha256(principal_id.casefold().encode("utf-8")).hexdigest()
+        return f"iac-{digest}"
+
+    @staticmethod
+    def _webhook_id(webhook_id: str) -> str:
+        return "webhook-" + hashlib.sha256(webhook_id.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _decode_webhook(document: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "webhook_id": document["webhook_id"],
+            "name": document["name"],
+            "url": document["url"],
+            "channel_type": document.get("channel_type", "generic"),
+            "min_severity": document.get("min_severity", "moderate"),
+            "enabled": bool(document.get("enabled", True)),
+            "created_by": document.get("created_by"),
+            "created_at": document["created_at"],
+        }
 
     @staticmethod
     def _decode_event(document: dict[str, Any]) -> dict[str, Any]:

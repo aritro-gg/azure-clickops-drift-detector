@@ -142,3 +142,35 @@ def test_events_are_idempotent_and_scoped_for_listing_stats_and_clearing():
     assert store.get_event("evt-1") is None
     remaining = store.get_event("evt-2")
     assert remaining is not None
+
+
+def test_cosmos_settings_webhooks_and_audit_logs():
+    store = CosmosStore(MemoryContainer())
+
+    entry, created = store.add_iac_principal("SPN-1", "prod-tf", "admin@example.com")
+    assert created is True
+    assert entry["principal_id"] == "spn-1"
+    _, dup_created = store.add_iac_principal("spn-1", "dup", "admin@example.com")
+    assert dup_created is False
+    assert len(store.list_iac_principals()) == 1
+    assert store.remove_iac_principal("SPN-1") is True
+    assert store.list_iac_principals() == []
+
+    hook = store.add_webhook(
+        "Slack", "https://hooks.slack.com/services/a/b/c", "slack", "moderate", "admin@example.com"
+    )
+    assert store.get_webhook(hook["webhook_id"])["name"] == "Slack"
+    assert len(store.list_webhooks()) == 1
+    assert store.remove_webhook(hook["webhook_id"]) is True
+    assert store.list_webhooks() == []
+
+    store.record_audit_log(
+        "iac_principal_added",
+        "admin-oid",
+        "Admin",
+        "admin@example.com",
+        details="Added spn-1",
+    )
+    logs = store.list_audit_logs(limit=10)
+    assert len(logs) == 1
+    assert logs[0]["action"] == "iac_principal_added"
