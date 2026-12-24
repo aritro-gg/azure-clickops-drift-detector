@@ -12,7 +12,6 @@ The application code is bundled separately from Terraform infrastructure:
 azure-clickops-drift-detector/
 ├── driftwatch/        # Complete app bundle (FastAPI, React SPA, tests, Dockerfile, .env.example)
 ├── terraform/         # App hosting infrastructure (single common RG: rg-driftwatch)
-├── infra/             # Separate monitored Azure POC infrastructure (cbpoc-rg)
 └── README.md
 ```
 
@@ -23,7 +22,6 @@ azure-clickops-drift-detector/
 | `driftwatch/tests/` | Pytest unit and route tests (70 tests) |
 | `driftwatch/Dockerfile` | Multi-stage Docker build (Node builds SPA, Python 3.12 serves FastAPI) |
 | `terraform/` | All Azure resources required to host Drift Detector in one common resource group (`rg-driftwatch`) |
-| `infra/` | Your separate Terraform-managed Azure POC resources monitored for drift |
 
 ### Is Docker Required?
 
