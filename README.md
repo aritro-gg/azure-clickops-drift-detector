@@ -97,7 +97,7 @@ Then update `container_image` in `terraform/terraform.tfvars` and run `terraform
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 npm.cmd --prefix frontend run build
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass; .\start.ps1
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
 Optional commercial licensing: set `LICENSE_PUBLIC_KEY` (RS256 PEM) and `LICENSE_KEY` (signed JWT). Leaving `LICENSE_PUBLIC_KEY` empty runs in community mode.
