@@ -6,7 +6,7 @@ Simple Azure Terraform drift monitoring powered by **remote Terraform state** in
 - **No app signup:** developers sign in with the same Microsoft account they use for the Azure Portal and automatically see only the resources/drifts allowed by their Azure RBAC.
 - **Enterprise-ready:** Admin UI for whitelisting Terraform SPNs, Teams/Slack/generic drift webhooks, immutable admin audit trail, and optional offline RS256 license validation.
 
-**Live dashboard:** https://driftwatch.graystone-293c65d4.centralindia.azurecontainerapps.io
+**Live dashboard:** https://driftwatch.lemonpond-f2313298.centralindia.azurecontainerapps.io
 
 ## How It Works
 
