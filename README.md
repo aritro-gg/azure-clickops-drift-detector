@@ -49,7 +49,7 @@ Create/activate the virtual environment (at repo root) and copy `driftwatch/.env
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r driftwatch\requirements.txt
+.\.venv\Scripts\python.exe -m pip install -r driftwatch\requirements-dev.txt
 Copy-Item driftwatch\.env.example driftwatch\.env
 # Fill in Entra ID & Azure values in driftwatch/.env
 ```
