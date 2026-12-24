@@ -218,12 +218,12 @@ resource "azurerm_role_assignment" "app_reader" {
 
 # Subscription Event Grid system topic inside the SAME common resource group
 resource "azurerm_eventgrid_system_topic" "app" {
-  name                   = var.event_grid_system_topic_name
-  resource_group_name    = azurerm_resource_group.app.name
-  location               = "global"
-  source_resource_id     = local.subscription_scope
-  topic_type             = "Microsoft.Resources.Subscriptions"
-  tags                   = var.tags
+  name                = var.event_grid_system_topic_name
+  resource_group_name = azurerm_resource_group.app.name
+  location            = "global"
+  source_resource_id  = local.subscription_scope
+  topic_type          = "Microsoft.Resources.Subscriptions"
+  tags                = var.tags
 }
 
 resource "azurerm_eventgrid_system_topic_event_subscription" "app" {

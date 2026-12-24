@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 
 from app.auth import AuthenticatedUser, get_current_user, require_roles
@@ -219,10 +220,21 @@ app = FastAPI(title="Azure Drift Watch", version="1.0.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 
 
+def _bearer_token(authorization: str | None) -> str | None:
+    if not isinstance(authorization, str):
+        return None
+    parts = authorization.split(" ", 1)
+    if len(parts) != 2 or parts[0].casefold() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
 def _authorize(expected_key: str, authorization: str | None) -> None:
     if not expected_key:
         raise HTTPException(status_code=503, detail="Baseline pipeline key is not configured")
-    if not hmac.compare_digest(authorization or "", f"Bearer {expected_key}"):
+    token = _bearer_token(authorization) or ""
+    if not hmac.compare_digest(token, expected_key):
         raise HTTPException(status_code=401, detail="Invalid or missing bearer token")
 
 
@@ -236,8 +248,9 @@ def _authorize_event_grid(
     candidates: list[str] = []
     if isinstance(x_eventgrid_key, str) and x_eventgrid_key:
         candidates.append(x_eventgrid_key)
-    if isinstance(authorization, str) and authorization.startswith("Bearer "):
-        candidates.append(authorization[len("Bearer "):])
+    bearer = _bearer_token(authorization)
+    if bearer:
+        candidates.append(bearer)
     if isinstance(code, str) and code:
         candidates.append(code)
     if not any(
@@ -595,25 +608,18 @@ def sync_remote_baselines(
     actor_id = "pipeline"
     actor_name = "CI/CD Pipeline"
     actor_email = ""
-    if (
-        settings.baseline_api_key
-        and hmac.compare_digest(
-            authorization or "", f"Bearer {settings.baseline_api_key}"
-        )
+    token = _bearer_token(authorization)
+    if token and settings.baseline_api_key and hmac.compare_digest(
+        token, settings.baseline_api_key
     ):
         pass
     else:
-        if not authorization or not authorization.startswith("Bearer "):
+        if not token:
             raise HTTPException(
                 status_code=401, detail="Invalid or missing bearer token"
             )
-        from fastapi.security import HTTPAuthorizationCredentials
-
         user = get_current_user(
-            HTTPAuthorizationCredentials(
-                scheme="Bearer",
-                credentials=authorization[len("Bearer "):],
-            )
+            HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
         )
         if "admin" not in user.roles:
             raise HTTPException(
