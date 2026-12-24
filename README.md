@@ -62,28 +62,35 @@ Simple Azure Terraform drift monitoring powered by **remote Terraform state** in
        TFSTATE_BLOB_NAME=production.tfstate
    ```
 
-## Terraform CI/CD Pipeline (GitHub Actions + OIDC)
+## App Infrastructure (`terraform/`)
 
-Copy [`.github/workflows/terraform-cicd.example.yml`](.github/workflows/terraform-cicd.example.yml) into your separate Terraform repo as `.github/workflows/terraform.yml`:
+All Azure resources required by Drift Detector live in a **single common resource group** (`rg-driftwatch`, `centralindia`) managed by Terraform in [`terraform/`](terraform/):
 
-- Runs `terraform fmt`, `init`, `validate`, and `plan` on pull requests.
-- Runs `terraform apply` on pushes to `main` using **OIDC workload identity federation** (zero stored SPN secrets).
-- Calls `POST /api/baselines/sync` right after `apply` to refresh the Drift Detector baseline from remote state.
+- `azurerm_resource_group` (`rg-driftwatch`)
+- `azurerm_log_analytics_workspace` (`driftwatch-logs`)
+- `azurerm_cosmosdb_account` (Free Tier) + `driftwatch` DB + `records` container
+- `azurerm_container_app_environment` (`driftwatch-env`, Consumption)
+- `azurerm_container_app` (`driftwatch`, scale-to-zero, Managed Identity)
+- `azurerm_cosmosdb_sql_role_assignment` (Data Contributor) + `azurerm_role_assignment` (Subscription `Reader`)
+- `azurerm_eventgrid_system_topic` (`eg-azure-drift-watch-prod`) + `azurerm_eventgrid_system_topic_event_subscription` (`azure-drift-watch`)
 
-## Hosting & Container Publishing
-
-- Hosted on **Azure Container Apps (Consumption, scale-to-zero)** + **Cosmos DB Free Tier** in `rg-driftwatch` (`centralindia`).
-- Container image is built and pushed to GHCR by `.github/workflows/publish-container.yml` on pushes to `main`.
-- Event Grid system topic `eg-azure-drift-watch-prod` (`Default-EventGrid`) pushes Azure change events directly to the Container App (no ngrok).
-
-Roll out a new build:
+Deploy or update the app stack:
 
 ```powershell
-az containerapp update `
-  --name driftwatch `
-  --resource-group rg-driftwatch `
-  --image "ghcr.io/aritro-gg/azure-clickops-drift-detector:<commit-sha>"
+Copy-Item terraform/terraform.tfvars.example terraform/terraform.tfvars
+# Fill in IDs and secrets (terraform.tfvars is gitignored)
+terraform -chdir=terraform init
+terraform -chdir=terraform apply
 ```
+
+To build and push a new container image manually (since GitHub workflows were removed):
+
+```powershell
+docker build -t ghcr.io/aritro-gg/azure-clickops-drift-detector:<tag> .
+docker push ghcr.io/aritro-gg/azure-clickops-drift-detector:<tag>
+```
+
+Then update `container_image` in `terraform/terraform.tfvars` and run `terraform -chdir=terraform apply`.
 
 ## Local Development & Tests
 
