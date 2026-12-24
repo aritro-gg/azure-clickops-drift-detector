@@ -16,3 +16,12 @@ data/
 *.tfstate
 *.tfstate.*
 terraform-state.json
+
+# Terraform
+**/.terraform/*
+*.tfvars
+*.tfvars.json
+!terraform.tfvars.example
+*.tfplan
+plan.json
+plan*.json
