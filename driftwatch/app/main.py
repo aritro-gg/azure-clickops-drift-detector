@@ -30,11 +30,14 @@ from app.database import (
     list_audit_logs,
     list_events,
     list_iac_principals,
+    list_suppressed_iac_principals,
     list_webhooks,
     record_audit_log,
     remove_iac_principal,
     remove_webhook,
     replace_baselines,
+    suppress_iac_principal,
+    unsuppress_iac_principal,
     update_event_status,
 )
 from app.event_processor import (
@@ -440,6 +443,7 @@ def get_iac_principals(
     _: AuthenticatedUser = Depends(ADMIN_ACCESS),
 ) -> dict[str, Any]:
     require_valid_license()
+    suppressed = list_suppressed_iac_principals()
     env_entries = [
         {
             "principal_id": pid,
@@ -449,6 +453,7 @@ def get_iac_principals(
             "created_at": None,
         }
         for pid in sorted(settings.iac_id_set)
+        if pid not in suppressed
     ]
     db_entries = [
         {**entry, "source": "database"}
@@ -464,11 +469,14 @@ def create_iac_principal(
 ) -> dict[str, Any]:
     require_valid_license()
     normalized = payload.principal_id.strip().casefold()
-    if normalized in settings.iac_id_set:
+    suppressed = list_suppressed_iac_principals()
+    if normalized in settings.iac_id_set and normalized not in suppressed:
         raise HTTPException(
             status_code=409,
             detail="Principal ID is already configured in IAC_PRINCIPAL_IDS",
         )
+    if normalized in suppressed:
+        unsuppress_iac_principal(normalized)
     entry, created = add_iac_principal(
         normalized,
         payload.display_name,
@@ -496,7 +504,11 @@ def delete_iac_principal(
 ) -> dict[str, str]:
     require_valid_license()
     normalized = principal_id.strip().casefold()
-    if not remove_iac_principal(normalized):
+    removed_from_db = remove_iac_principal(normalized)
+    suppressed_from_env = False
+    if normalized in settings.iac_id_set:
+        suppressed_from_env = suppress_iac_principal(normalized, _actor_label(user))
+    if not removed_from_db and not suppressed_from_env:
         raise HTTPException(status_code=404, detail="Whitelisted principal not found")
     record_audit_log(
         action="iac_principal_removed",

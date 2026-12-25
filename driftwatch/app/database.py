@@ -77,6 +77,11 @@ def initialize_database(database_path: str | None = None) -> None:
                 added_by TEXT,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS iac_principal_suppressions (
+                principal_id TEXT PRIMARY KEY COLLATE NOCASE,
+                suppressed_by TEXT,
+                created_at TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS notification_webhooks (
                 webhook_id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -479,10 +484,59 @@ def remove_iac_principal(
     return cursor.rowcount > 0
 
 
+def list_suppressed_iac_principals(
+    database_path: str | None = None,
+) -> set[str]:
+    if store := _cosmos_store(database_path):
+        return store.list_suppressed_iac_principals()
+    with _connect(database_path) as connection:
+        rows = connection.execute(
+            "SELECT principal_id FROM iac_principal_suppressions"
+        ).fetchall()
+    return {str(row["principal_id"]).strip().casefold() for row in rows}
+
+
+def suppress_iac_principal(
+    principal_id: str,
+    suppressed_by: str,
+    database_path: str | None = None,
+) -> bool:
+    if store := _cosmos_store(database_path):
+        return store.suppress_iac_principal(principal_id, suppressed_by)
+    normalized = principal_id.strip().casefold()
+    now = datetime.now(timezone.utc).isoformat()
+    with _connect(database_path) as connection:
+        connection.execute(
+            """INSERT OR IGNORE INTO iac_principal_suppressions
+               (principal_id, suppressed_by, created_at)
+               VALUES (?, ?, ?)""",
+            (normalized, suppressed_by, now),
+        )
+        return connection.total_changes > 0
+
+
+def unsuppress_iac_principal(
+    principal_id: str, database_path: str | None = None
+) -> bool:
+    if store := _cosmos_store(database_path):
+        return store.unsuppress_iac_principal(principal_id)
+    with _connect(database_path) as connection:
+        cursor = connection.execute(
+            "DELETE FROM iac_principal_suppressions WHERE principal_id = ? COLLATE NOCASE",
+            (principal_id.strip().casefold(),),
+        )
+    return cursor.rowcount > 0
+
+
 def get_effective_iac_principal_ids(
     env_ids: set[str] | None = None, database_path: str | None = None
 ) -> set[str]:
-    merged = {item.strip().casefold() for item in (env_ids or set()) if item.strip()}
+    suppressed = list_suppressed_iac_principals(database_path)
+    merged = {
+        item.strip().casefold()
+        for item in (env_ids or set())
+        if item.strip() and item.strip().casefold() not in suppressed
+    }
     for entry in list_iac_principals(database_path):
         pid = str(entry.get("principal_id") or "").strip().casefold()
         if pid:

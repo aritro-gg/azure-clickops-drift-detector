@@ -74,8 +74,25 @@ def test_iac_principal_whitelist_crud_merges_with_env_and_audits(monkeypatch, tm
     assert {item["principal_id"] for item in listing} == {"env-spn-id", "db-spn-id"}
 
     assert main.delete_iac_principal("db-spn-id", user=_admin()) == {"removed": "db-spn-id"}
+    assert main.delete_iac_principal("env-spn-id", user=_admin()) == {"removed": "env-spn-id"}
+    assert get_effective_iac_principal_ids(main.settings.iac_id_set, db_path) == set()
+    assert main.get_iac_principals(_=_admin())["principals"] == []
+
+    # Re-adding a previously removed env SPN unsuppresses and persists it cleanly
+    readded = main.create_iac_principal(
+        IacPrincipalCreate(principal_id="env-spn-id", display_name="restored-tf-spn"),
+        user=_admin(),
+    )
+    assert readded["source"] == "database"
+    assert get_effective_iac_principal_ids(main.settings.iac_id_set, db_path) == {"env-spn-id"}
+
     audit_actions = [entry["action"] for entry in list_audit_logs(database_path=db_path)]
-    assert audit_actions == ["iac_principal_removed", "iac_principal_added"]
+    assert audit_actions == [
+        "iac_principal_added",
+        "iac_principal_removed",
+        "iac_principal_removed",
+        "iac_principal_added",
+    ]
 
 
 def test_webhook_crud_masks_url_and_records_audit(monkeypatch, tmp_path):

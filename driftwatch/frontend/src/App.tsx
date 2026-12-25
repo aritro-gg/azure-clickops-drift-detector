@@ -588,9 +588,7 @@ function App({ apiScope }: Props): JSX.Element {
                           <td><span className={`settings-badge ${spn.source === 'env' ? 'settings-badge-env' : 'settings-badge-db'}`}>{spn.source}</span></td>
                           <td>{spn.added_by || '—'}</td>
                           <td>
-                            {spn.source === 'database' ? (
-                              <button className="clear-button" type="button" disabled={busy} onClick={() => void removeSpn(spn.principal_id)}>Remove</button>
-                            ) : <span className="impact-empty">Read-only (env)</span>}
+                            <button className="clear-button" type="button" disabled={busy} onClick={() => void removeSpn(spn.principal_id)}>Remove</button>
                           </td>
                         </tr>
                       ))}

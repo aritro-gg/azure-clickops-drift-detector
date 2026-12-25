@@ -156,6 +156,12 @@ def test_cosmos_settings_webhooks_and_audit_logs():
     assert store.remove_iac_principal("SPN-1") is True
     assert store.list_iac_principals() == []
 
+    assert store.suppress_iac_principal("ENV-SPN", "admin@example.com") is True
+    assert store.suppress_iac_principal("env-spn", "admin@example.com") is False
+    assert store.list_suppressed_iac_principals() == {"env-spn"}
+    assert store.unsuppress_iac_principal("ENV-SPN") is True
+    assert store.list_suppressed_iac_principals() == set()
+
     hook = store.add_webhook(
         "Slack", "https://hooks.slack.com/services/a/b/c", "slack", "moderate", "admin@example.com"
     )

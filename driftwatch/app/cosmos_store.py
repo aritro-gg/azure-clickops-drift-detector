@@ -399,6 +399,47 @@ class CosmosStore:
         self._delete(document)
         return True
 
+    def list_suppressed_iac_principals(self) -> set[str]:
+        documents = self._query(
+            "SELECT * FROM c WHERE c.partition_key = @partition_key "
+            "AND c.doc_type = @doc_type",
+            [
+                {"name": "@partition_key", "value": SETTINGS_PARTITION},
+                {"name": "@doc_type", "value": "iac_principal_suppression"},
+            ],
+        )
+        return {
+            str(doc["principal_id"]).strip().casefold()
+            for doc in documents
+            if doc.get("principal_id")
+        }
+
+    def suppress_iac_principal(
+        self, principal_id: str, suppressed_by: str
+    ) -> bool:
+        normalized = principal_id.strip().casefold()
+        document = {
+            "id": self._iac_suppression_id(normalized),
+            "partition_key": SETTINGS_PARTITION,
+            "doc_type": "iac_principal_suppression",
+            "principal_id": normalized,
+            "suppressed_by": suppressed_by,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        try:
+            self.container.create_item(body=document)
+            return True
+        except CosmosResourceExistsError:
+            return False
+
+    def unsuppress_iac_principal(self, principal_id: str) -> bool:
+        normalized = principal_id.strip().casefold()
+        document = self._read(self._iac_suppression_id(normalized), SETTINGS_PARTITION)
+        if document is None or document.get("doc_type") != "iac_principal_suppression":
+            return False
+        self._delete(document)
+        return True
+
     def list_webhooks(self) -> list[dict[str, Any]]:
         documents = self._query(
             "SELECT * FROM c WHERE c.partition_key = @partition_key "
@@ -563,6 +604,11 @@ class CosmosStore:
     def _iac_principal_id(principal_id: str) -> str:
         digest = hashlib.sha256(principal_id.casefold().encode("utf-8")).hexdigest()
         return f"iac-{digest}"
+
+    @staticmethod
+    def _iac_suppression_id(principal_id: str) -> str:
+        digest = hashlib.sha256(principal_id.casefold().encode("utf-8")).hexdigest()
+        return f"iac-suppressed-{digest}"
 
     @staticmethod
     def _webhook_id(webhook_id: str) -> str:
