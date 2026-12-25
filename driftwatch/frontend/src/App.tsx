@@ -652,7 +652,7 @@ function App({ apiScope }: Props): JSX.Element {
 
               <section className="settings-card">
                 <h2>Admin Audit Trail</h2>
-                <p className="settings-desc">Immutable log of alert status changes, cleared activity, SPN whitelist updates, and webhook changes.</p>
+                <p className="settings-desc">Shows the 5 most recent alert status changes, cleared activity, SPN whitelist updates, and webhook changes.</p>
                 <div className="table-scroll">
                   <table className="settings-table">
                     <thead><tr><th>TIME (IST)</th><th>ACTION</th><th>ACTOR</th><th>DETAILS</th></tr></thead>

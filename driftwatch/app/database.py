@@ -616,6 +616,9 @@ def remove_webhook(
     return cursor.rowcount > 0
 
 
+MAX_AUDIT_LOGS = 5
+
+
 def record_audit_log(
     action: str,
     actor_id: str,
@@ -644,6 +647,15 @@ def record_audit_log(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (audit_id, action, event_id, actor_id, actor_name, actor_email, details, now),
         )
+        connection.execute(
+            """DELETE FROM audit_logs
+               WHERE audit_id NOT IN (
+                   SELECT audit_id FROM audit_logs
+                   ORDER BY created_at DESC, rowid DESC
+                   LIMIT ?
+               )""",
+            (MAX_AUDIT_LOGS,),
+        )
     return {
         "audit_id": audit_id,
         "action": action,
@@ -657,15 +669,15 @@ def record_audit_log(
 
 
 def list_audit_logs(
-    limit: int = 100, database_path: str | None = None
+    limit: int = MAX_AUDIT_LOGS, database_path: str | None = None
 ) -> list[dict[str, Any]]:
-    limit = min(max(limit, 1), 500)
+    limit = min(max(limit, 1), MAX_AUDIT_LOGS)
     if store := _cosmos_store(database_path):
         return store.list_audit_logs(limit)
     with _connect(database_path) as connection:
         rows = connection.execute(
             "SELECT audit_id, action, event_id, actor_id, actor_name, actor_email, "
-            "details, created_at FROM audit_logs ORDER BY created_at DESC LIMIT ?",
+            "details, created_at FROM audit_logs ORDER BY created_at DESC, rowid DESC LIMIT ?",
             (limit,),
         ).fetchall()
     return [dict(row) for row in rows]

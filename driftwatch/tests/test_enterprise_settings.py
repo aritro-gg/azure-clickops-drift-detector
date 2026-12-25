@@ -150,9 +150,37 @@ def test_alert_status_change_and_clear_record_audit_trail(monkeypatch, tmp_path)
     main.set_alert_status("evt-audit", EventStatusUpdate(status="resolved"), user=_admin())
     main.delete_alerts(user=_admin())
 
-    entries = main.get_audit_trail(limit=10, _=_admin())["entries"]
+    entries = main.get_audit_trail(limit=5, _=_admin())["entries"]
     assert [e["action"] for e in entries] == ["alerts_cleared", "alert_resolved"]
     assert entries[0]["actor_email"] == "admin@example.com"
+
+
+def test_audit_trail_retains_only_most_recent_five_entries(monkeypatch, tmp_path):
+    db_path = str(tmp_path / "audit-cap.db")
+    initialize_database(db_path)
+    monkeypatch.setattr(main.settings, "database_path", db_path)
+
+    from app.database import record_audit_log
+
+    for idx in range(7):
+        record_audit_log(
+            action=f"action_{idx}",
+            actor_id="admin-oid",
+            actor_name="Admin User",
+            actor_email="admin@example.com",
+            details=f"entry {idx}",
+            database_path=db_path,
+        )
+
+    entries = list_audit_logs(limit=100, database_path=db_path)
+    assert len(entries) == 5
+    assert [e["action"] for e in entries] == [
+        "action_6",
+        "action_5",
+        "action_4",
+        "action_3",
+        "action_2",
+    ]
 
 
 def test_event_grid_accepts_header_bearer_and_query_keys(monkeypatch):

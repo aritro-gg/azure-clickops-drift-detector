@@ -604,7 +604,7 @@ def test_webhook(
 
 @app.get("/api/audit")
 def get_audit_trail(
-    limit: int = Query(default=100, ge=1, le=500),
+    limit: int = Query(default=5, ge=1, le=5),
     _: AuthenticatedUser = Depends(ADMIN_ACCESS),
 ) -> dict[str, Any]:
     require_valid_license()

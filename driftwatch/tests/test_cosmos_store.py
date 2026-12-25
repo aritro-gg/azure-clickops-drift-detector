@@ -37,6 +37,8 @@ class MemoryContainer:
             ]
         if "ORDER BY c.received_at DESC" in query:
             documents.sort(key=lambda item: item["received_at"], reverse=True)
+        if "ORDER BY c.created_at DESC" in query:
+            documents.sort(key=lambda item: item["created_at"], reverse=True)
         return deepcopy(documents)
 
     def create_item(self, *, body):
@@ -180,3 +182,10 @@ def test_cosmos_settings_webhooks_and_audit_logs():
     logs = store.list_audit_logs(limit=10)
     assert len(logs) == 1
     assert logs[0]["action"] == "iac_principal_added"
+
+    for idx in range(7):
+        store.record_audit_log(
+            f"evt_{idx}", "admin-oid", "Admin", "admin@example.com", details=f"d{idx}"
+        )
+    capped = store.list_audit_logs(limit=100)
+    assert len(capped) == 5

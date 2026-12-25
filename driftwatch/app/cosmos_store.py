@@ -516,6 +516,16 @@ class CosmosStore:
             "created_at": now,
         }
         self.container.create_item(body=document)
+        all_logs = self._query(
+            "SELECT * FROM c WHERE c.partition_key = @partition_key "
+            "AND c.doc_type = @doc_type ORDER BY c.created_at DESC",
+            [
+                {"name": "@partition_key", "value": AUDIT_PARTITION},
+                {"name": "@doc_type", "value": "audit_log"},
+            ],
+        )
+        for stale in all_logs[5:]:
+            self._delete(stale)
         return {
             key: document[key]
             for key in (
@@ -530,7 +540,8 @@ class CosmosStore:
             )
         }
 
-    def list_audit_logs(self, limit: int = 100) -> list[dict[str, Any]]:
+    def list_audit_logs(self, limit: int = 5) -> list[dict[str, Any]]:
+        limit = min(max(limit, 1), 5)
         documents = self._query(
             "SELECT * FROM c WHERE c.partition_key = @partition_key "
             "AND c.doc_type = @doc_type ORDER BY c.created_at DESC",
